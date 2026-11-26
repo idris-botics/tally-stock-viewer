@@ -3267,6 +3267,17 @@ def _find_children_by_qty(car_name: str):
         json_file = ITEM_STOCK_CACHE_JSON
         if os.path.exists(json_file):
             try:
+                # Taken BEFORE the parse: if the file is replaced while it is being read, the stored
+                # fingerprint is already out of date and the next request parses again.
+                fingerprint = _file_fingerprint(json_file)
+                with DATA_CACHE_LOCK:
+                    cache = STOCK_QTY_CACHE
+                    # "json_map" is set only here. _load_training_stock_qty_map() writes the same two other
+                    # keys but takes its fingerprint AFTER parsing, so its entry can hold old quantities
+                    # under a new file's fingerprint: never reuse an entry this branch did not store.
+                    if (cache["fingerprint"] == fingerprint and cache["qty_map"]
+                            and cache.get("json_map") is cache["qty_map"]):
+                        return cache["qty_map"]
                 with open(json_file, "r", encoding="utf-8") as handle:
                     payload = json.load(handle)
                 qty_map = {}
@@ -3280,8 +3291,7 @@ def _find_children_by_qty(car_name: str):
                         qty_map[_norm(item_name)] = qty
                 if qty_map:
                     with DATA_CACHE_LOCK:
-                        STOCK_QTY_CACHE["fingerprint"] = _file_fingerprint(json_file)
-                        STOCK_QTY_CACHE["qty_map"] = qty_map
+                        STOCK_QTY_CACHE.update(fingerprint=fingerprint, qty_map=qty_map, json_map=qty_map)
                     return qty_map
             except Exception:
                 pass
