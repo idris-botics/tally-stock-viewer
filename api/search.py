@@ -1,8 +1,11 @@
+import logging
+
 from flask import Blueprint, jsonify, request, session
 
 from utils.normalize import extract_car_base_name, normalize_text, strip_shelf_code_for_display
 
 
+logger = logging.getLogger(__name__)
 search_bp = Blueprint("search", __name__)
 _dependencies = {}
 
@@ -81,7 +84,8 @@ def search_cars():
         try:
             ensure_loaded()
         except Exception:
-            pass
+            logger.warning("Loading the car data before a car search failed (api/search.py); "
+                           "searching what is already loaded", exc_info=True)
 
     car_models = _get_dependency("get_car_models")()
 

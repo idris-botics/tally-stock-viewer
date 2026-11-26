@@ -2160,6 +2160,8 @@ def fetch_item_stock_flat():
             from utils.excel_helpers import load_excel_column  # lazy -- see the import site's comment
             values = load_excel_column(main_file, col_index=0, min_row=1)
         except Exception:
+            logger.warning("Could not read the item names in %s; this stock export is not filtered by them",
+                           os.path.relpath(main_file, BASE_DIR), exc_info=True)
             return set()
 
         names = set()
@@ -3345,7 +3347,8 @@ def _find_children_by_qty(car_name: str):
                         STOCK_QTY_CACHE.update(fingerprint=fingerprint, qty_map=qty_map, json_map=qty_map)
                     return qty_map
             except Exception:
-                pass
+                logger.warning("Could not read the stock quantities in %s; trying the Excel export instead",
+                               os.path.relpath(json_file, BASE_DIR), exc_info=True)
 
         stock_file = get_latest_stock_file_path()
         fingerprint = _file_fingerprint(stock_file)
@@ -3373,6 +3376,8 @@ def _find_children_by_qty(car_name: str):
                     continue
                 qty_map[_norm(item_name)] = qty
         except Exception:
+            logger.warning("Could not read the stock quantities in %s; using no quantities",
+                           os.path.relpath(stock_file, BASE_DIR), exc_info=True)
             qty_map = {}
 
         with DATA_CACHE_LOCK:
