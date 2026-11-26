@@ -771,6 +771,9 @@ def _ensure_users_schema(conn):
         conn.execute("UPDATE users SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL OR TRIM(created_at) = ''")
     if "is_active" not in columns:
         conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+    if "session_epoch" not in columns:
+        # A dealer's login stores this number; raising it ends the sessions that carry the old one.
+        conn.execute("ALTER TABLE users ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0")
     if "last_login" not in columns:
         conn.execute("ALTER TABLE users ADD COLUMN last_login TEXT")
     if "last_active_at" not in columns:
@@ -2180,7 +2183,7 @@ def authenticate_user(username, access_code):
     with get_connection() as conn:
         row = conn.execute(
             """
-            SELECT id, username, role, is_active
+            SELECT id, username, role, is_active, session_epoch
             FROM users
             WHERE LOWER(username) = LOWER(?) AND access_code = ?
             LIMIT 1
@@ -2188,6 +2191,14 @@ def authenticate_user(username, access_code):
             (username_value, access_code_value),
         ).fetchone()
     return _row_to_dict(row)
+
+
+def get_session_state(user_id):
+    """(is_active, session_epoch) of one account, or None if it does not exist. app.require_login checks
+    dealer sessions against it (through a short cache). Never put the epoch in a response or a log line."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT is_active, session_epoch FROM users WHERE id = ?", (int(user_id),)).fetchone()
+    return (int(row["is_active"]), int(row["session_epoch"])) if row else None
 
 
 def update_last_login(user_id):
@@ -2422,7 +2433,10 @@ def toggle_customer_active_status(user_id):
             raise ValueError("only customer accounts can be paused or resumed")
 
         new_status = 0 if user.get("is_active") else 1
-        conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (new_status, user_id_value))
+        # Pausing also ends the account's sessions for good: resuming does not bring them back.
+        epoch_step = 0 if new_status else 1
+        conn.execute("UPDATE users SET is_active = ?, session_epoch = session_epoch + ? WHERE id = ?",
+                     (new_status, epoch_step, user_id_value))
         user["is_active"] = new_status
     return user
 
@@ -2430,10 +2444,11 @@ def toggle_customer_active_status(user_id):
 @_marks_accounts_dirty
 def set_all_customer_active_status(is_active):
     status_value = 1 if is_active else 0
+    epoch_step = 0 if status_value else 1      # a bulk pause ends every dealer session for good
     with get_connection() as conn:
         cursor = conn.execute(
-            "UPDATE users SET is_active = ? WHERE role = 'customer'",
-            (status_value,),
+            "UPDATE users SET is_active = ?, session_epoch = session_epoch + ? WHERE role = 'customer'",
+            (status_value, epoch_step),
         )
     return cursor.rowcount
 
@@ -2475,7 +2490,10 @@ def update_access_code(user_id, new_access_code):
         user = _row_to_dict(row)
         if not user:
             raise ValueError("user not found")
-        conn.execute("UPDATE users SET access_code = ? WHERE id = ?", (access_code_value, user_id_value))
+        conn.execute("UPDATE users SET access_code = ?, session_epoch = session_epoch + 1 WHERE id = ?",
+                     (access_code_value, user_id_value))
+        # Read back in the same transaction: change_password needs it to keep the current device logged in.
+        user["session_epoch"] = conn.execute("SELECT session_epoch FROM users WHERE id = ?", (user_id_value,)).fetchone()[0]
     return user
 
 

@@ -494,12 +494,57 @@ def _start_request_timer():
     g.request_start_time = time.perf_counter()
 
 
+# ============================================================
+# DEALER SESSION REVOCATION
+# ============================================================
+# A dealer's cookie lasts 90 days, so the account behind it is checked on each
+# request: deleted, paused, or its session_epoch moved on (pause, code reset,
+# password change) means "not logged in". The answer is cached per user for
+# SESSION_STATE_TTL_SECONDS, and every route that changes an account clears the
+# cache after its write, so the next request sees the change. That relies on the
+# site being ONE process (serve.py: waitress with threads).
+SESSION_STATE_TTL_SECONDS = 30
+SESSION_STATE_MAX_ENTRIES = 5000
+_session_state_lock = threading.Lock()
+_session_state_cache = {}  # user_id -> (expires, as time.monotonic(); (is_active, session_epoch) or None)
+
+
+def _session_state_cached(user_id):
+    # The lock stays held during the one small query: a user's parallel requests
+    # then share a single lookup, and a cache clear cannot slip in between the
+    # read and the store (which would keep the old state for another 30 seconds).
+    with _session_state_lock:
+        now = time.monotonic()
+        entry = _session_state_cache.get(user_id)
+        if entry is not None and now < entry[0]:
+            return entry[1]
+        state = db.get_session_state(user_id)
+        if user_id not in _session_state_cache and len(_session_state_cache) >= SESSION_STATE_MAX_ENTRIES:
+            _session_state_cache.clear()
+        _session_state_cache[user_id] = (now + SESSION_STATE_TTL_SECONDS, state)
+        return state
+
+
+def _session_state_cache_clear():
+    """Call AFTER every write that pauses, resumes, deletes or re-codes an account."""
+    with _session_state_lock:
+        _session_state_cache.clear()
+
+
 @app.before_request
 def require_login():
     session.permanent = True
     if request.endpoint in PUBLIC_ENDPOINTS or request.endpoint is None:
         return None
-    if _current_role() is None:
+    role = _current_role()
+    if role == "customer":
+        user_id = _current_user_id()
+        state = None if user_id is None else _session_state_cached(user_id)
+        # A cookie issued before this check has no "epoch": it is accepted while the account exists and is active.
+        if state is None or not state[0] or ("epoch" in session and session["epoch"] != state[1]):
+            session.clear()
+            role = None          # from here on this is an ordinary logged-out request
+    if role is None:
         if request.method == "GET":
             return render_template(
                 "login.html",
@@ -3145,6 +3190,8 @@ def login():
     session["user_id"] = user_record["id"]
     session["username"] = user_record["username"]
     session["role"] = user_record["role"]
+    if user_record["role"] == "customer":
+        session["epoch"] = user_record["session_epoch"]
     # Only customers can be "remembered"; the session interface ignores this
     # flag for admin, and an unchecked box gives the normal short lifetime.
     session["remember"] = bool(request.form.get("remember_me"))
@@ -3182,9 +3229,13 @@ def change_password():
         return render_template("change_password.html", error="New password must be different from the current one."), 400
 
     try:
-        db.update_access_code(user_record["id"], new_password)
+        updated = db.update_access_code(user_record["id"], new_password)
     except ValueError as exc:
         return render_template("change_password.html", error=str(exc)), 400
+    _session_state_cache_clear()
+    # The change cut off every session of this account; this device takes the new number and stays logged in.
+    if _current_role() == "customer" and user_record["id"] == _current_user_id():
+        session["epoch"] = updated["session_epoch"]
 
     db.log_account_action(user_record["id"], "self_password_change", user_record["id"])
     logger.info("Password self-changed by user_id=%s", user_record["id"])
@@ -3871,6 +3922,7 @@ def admin_reset_customer_access_code(user_id):
         db.update_access_code(user_id, new_access_code)
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
+    _session_state_cache_clear()
 
     db.log_account_action(user_id, "access_code_reset", _current_user_id())
     return jsonify({"success": True, "message": f"Access code for '{row['username']}' updated."})
@@ -4160,6 +4212,7 @@ def admin_toggle_user_status(user_id):
         message = str(exc)
         status = 404 if "not found" in message.lower() else 400
         return jsonify({"success": False, "error": message}), status
+    _session_state_cache_clear()
 
     is_active = bool(updated_user.get("is_active"))
     action = "resumed" if is_active else "paused"
@@ -4179,6 +4232,7 @@ def admin_set_all_customer_status():
     payload = request.get_json(silent=True) or request.form or {}
     is_active = bool(payload.get("is_active", True))
     updated_count = db.set_all_customer_active_status(is_active)
+    _session_state_cache_clear()
     action = "resumed" if is_active else "paused"
     db.log_account_action(None, f"bulk_{action}", _current_user_id())
     return jsonify({
@@ -4199,6 +4253,7 @@ def admin_delete_user(user_id):
         message = str(exc)
         status = 404 if "not found" in message.lower() else 400
         return jsonify({"success": False, "error": message}), status
+    _session_state_cache_clear()
 
     # account_logs.user_id is a real foreign key into users(id); the row
     # this would reference is the one just deleted above (ON DELETE SET
