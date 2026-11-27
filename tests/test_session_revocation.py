@@ -147,6 +147,35 @@ class SessionRevocation(unittest.TestCase):
         self.assertFalse(self.toggle(self.user_id("star")))
         self.assertEqual(self.cars(dealer), 401)
 
+    # ---- a cookie without "epoch" counts as epoch 0, so a later reset or pause ends it too
+    def test_legacy_cookie_is_refused_after_a_code_reset(self):
+        user_id = self.create_dealer()
+        old = self.legacy_client("newdealer")
+        self.assertEqual(self.cars(old), 200)
+        self.reset_code(user_id, "code-2")
+        self.assertNotIn("epoch", self.session_of(old), "control: still the old kind of cookie")
+        self.assertEqual(self.cars(old), 401)
+
+    def test_legacy_cookie_is_refused_after_pause_then_resume(self):
+        star = self.user_id("star")
+        old = self.legacy_client()                        # sends nothing while the account is paused
+        self.assertEqual(self.cars(old), 200)
+        self.assertFalse(self.toggle(star))
+        self.assertTrue(self.toggle(star))
+        self.assertNotIn("epoch", self.session_of(old), "control: still the old kind of cookie")
+        self.assertEqual(self.cars(old), 401)
+
+    def test_legacy_cookie_on_an_unchanged_account_still_works(self):
+        old = self.legacy_client()
+        other = self.create_dealer()
+        self.reset_code(other, "code-2")                  # changes to another account must not matter
+        self.assertFalse(self.toggle(other))
+        self.assertTrue(self.toggle(other))
+        self.assertEqual(self.cars(old), 200)
+        self.forget()                                     # and again on a fresh lookup
+        self.assertEqual(self.cars(old), 200)
+        self.assertEqual(self.session_of(old).get("role"), "customer")
+
     # ---- 6
     def test_admin_session_unaffected(self):
         real_admin = self.login("admin", "idris123")

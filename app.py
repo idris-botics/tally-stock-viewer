@@ -540,8 +540,8 @@ def require_login():
     if role == "customer":
         user_id = _current_user_id()
         state = None if user_id is None else _session_state_cached(user_id)
-        # A cookie issued before this check has no "epoch": it is accepted while the account exists and is active.
-        if state is None or not state[0] or ("epoch" in session and session["epoch"] != state[1]):
+        # A cookie issued before this check has no "epoch" and counts as 0, the value every existing account starts at.
+        if state is None or not state[0] or session.get("epoch", 0) != state[1]:
             session.clear()
             role = None          # from here on this is an ordinary logged-out request
     if role is None:
