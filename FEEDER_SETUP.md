@@ -139,6 +139,9 @@ Then restart the PC once and confirm `logs\feeder.log` starts filling in by itse
 
 ## Updating later
 
+**From home:** after the one-time install in `docs/REMOTE_UPDATE.md`, send updates from your own laptop.
+The rest of this section is the manual way, at the shop PC.
+
 Double-click `update_feeder.bat`. It refuses unless `.env` has `MACHINE_ROLE=feeder`, aborts
 (touching nothing) if any tracked file has local changes, then fetches and moves to
 `origin/main` with `git checkout -B main origin/main` - not `git pull`, so it works even when

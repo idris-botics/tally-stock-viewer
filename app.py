@@ -44,6 +44,7 @@ import activity_tiers
 import cloud_backup
 import database as db
 import image_scanner
+import shop_status
 from api.search import search_bp, set_search_dependencies
 from config import Config
 from tally.sync import fetch_from_tally_with_retry
@@ -2797,10 +2798,14 @@ def _push_data_to_cloud():
             "main_hierarchy": main_hierarchy_rows,
             "item_stock": item_stock_rows,
         }
+        headers = {"X-Intake-Token": cloud_token}
+        report = shop_status.header_value(BASE_DIR) if os.environ.get("FEEDER_MODE") == "1" else ""
+        if report:
+            headers[shop_status.HEADER] = report
         response = requests.post(
             cloud_url,
             json=payload,
-            headers={"X-Intake-Token": cloud_token},
+            headers=headers,
             timeout=30,
         )
         if response.status_code == 200:
@@ -6023,6 +6028,29 @@ def _persist_feeder_last_seen(moment):
 
 FEEDER_LAST_SEEN_AT = _load_feeder_last_seen()
 
+# The shop PC's own report (version, remote update result, latest warning) -- see shop_status.py.
+SHOP_STATUS_FILE = os.path.join(BASE_DIR, "data", "shop_status.json")
+
+
+def _remember_shop_status(header_text):
+    """After an accepted push. Never raises and never changes the answer to the feeder."""
+    try:
+        report = shop_status.parse_header(header_text)
+        if report:
+            _atomic_json_write(SHOP_STATUS_FILE, {"received_epoch": time.time(), "report": report})
+    except Exception:
+        logger.warning("Could not store the shop PC status report")
+
+
+def _shop_status_lines():
+    try:
+        with open(SHOP_STATUS_FILE, "r", encoding="utf-8") as handle:
+            stored = json.load(handle)
+        report = shop_status.clean(stored["report"])
+        return shop_status.lines_for_page(report, float(stored["received_epoch"])) if report else []
+    except Exception:
+        return []
+
 
 def _validate_intake_payload(payload):
     """Checks a pushed payload and returns (clean, error). `clean` holds the three lists with every quantity a
@@ -7487,7 +7515,9 @@ def _sales_status_payload():
 @admin_required
 def stock_mgmt_sales_status():
     try:
-        return jsonify(_stock_mgmt_cached(("sales_status", get_data_versions()["data_version"]), _sales_status_payload))
+        payload = _stock_mgmt_cached(("sales_status", get_data_versions()["data_version"]), _sales_status_payload)
+        shop_lines = _shop_status_lines()          # not cached: it changes with every push
+        return jsonify(dict(payload, shop_lines=shop_lines) if shop_lines else payload)
     except Exception as exc:
         return _stock_mgmt_failure(exc)
 
@@ -7595,6 +7625,7 @@ def intake_sync_data():
     global FEEDER_LAST_SEEN_AT
     FEEDER_LAST_SEEN_AT = datetime.now()
     _persist_feeder_last_seen(FEEDER_LAST_SEEN_AT)
+    _remember_shop_status(request.headers.get(shop_status.HEADER))
 
     logger.info(
         "Cloud intake: received and applied pushed data (%d cars, %d hierarchy rows, %d stock rows)",

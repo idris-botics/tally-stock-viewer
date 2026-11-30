@@ -634,6 +634,7 @@
             // what the shop last did: received, refused (only while the refusal is newer than the last accepted push), and silence
             var news = [];
             if (data.no_news_line) { news.push(el("div", { class: "notice error", id: "salesNoNews", role: "alert", style: "display:block;position:static;margin:6px 0", text: data.no_news_line })); }
+            if (data.shop_lines) { news.push(el("div", { class: "meta", id: "shopStatus", style: "margin:6px 0" }, data.shop_lines.map(function (line) { return el("div", { text: line }); }))); }
             if (data.refused_line) { news.push(el("div", { class: "notice error", id: "salesRefused", role: "alert", style: "display:block;position:static;margin:6px 0", text: data.refused_line })); }
             if (!data.has_data) {
                 body.replaceChildren.apply(body, news.concat([el("div", { text: data.company_pin ? "The shop has registered a Tally company but no sales lines are stored." : "No sales data received yet." })]));

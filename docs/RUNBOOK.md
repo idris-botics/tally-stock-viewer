@@ -100,7 +100,9 @@ The Python version is **not pinned** in the repo: Render uses its default (3.14.
 
 ## 6. Updating the shop PC safely (with the role guard)
 
-**Easiest (2026-10-21 onwards): `tools/shop/SHOP_UPDATE.bat`.** It is one self-contained text file that is pasted into Notepad on the shop PC and saved in the feeder folder (steps for a non-technical person: `docs/SHOP_VISIT.md`). It does everything below by itself (checks, backup of `.env` and `data`, finds the task, updates, proves the guard, waits for a successful push, rolls back on any failure) and shows a big PASS or FAIL. The manual steps below remain as the fallback.
+**From home (once installed): a signed shop release, see `docs/REMOTE_UPDATE.md`.** The shop PC's version and the result of the last release show on the website under Stock Management > Sales data.
+
+**By hand at the shop: `tools/shop/SHOP_UPDATE.bat`.** It is one self-contained text file that is pasted into Notepad on the shop PC and saved in the feeder folder (steps for a non-technical person: `docs/SHOP_VISIT.md`). It does everything below by itself (checks, backup of `.env` and `data`, finds the task, updates, proves the guard, waits for a successful push, rolls back on any failure) and shows a big PASS or FAIL. The manual steps below remain as the fallback.
 
 **Never use `git pull` on the shop PC.** History on GitHub was rewritten once; `git pull` can create a merge mess, and an old copy of the code can bring the web app back. Use `update_feeder.bat` (it refuses unless `.env` has exactly one `MACHINE_ROLE=feeder` line, aborts if any tracked file was edited, moves to the latest `origin/main` without `git pull`, installs only the packages the feeder needs from `requirements-feeder.txt`, checks the feeder still loads, restarts the task, and prints old -> new commit). **If the package install or the load check fails, it puts the previous commit back and restarts the task by itself** (exit code 1, message `[ROLLBACK] ...`), so a failed update never leaves the feeder stopped on half-new code.
 

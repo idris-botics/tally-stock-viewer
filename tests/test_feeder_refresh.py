@@ -29,6 +29,7 @@ class Rig:
         self.intake_status = 200     # what the mock intake answers to a push
         self.requests = []           # (time, kind)
         self.pushes = []             # (time, body)
+        self.push_headers = []
         rig = self
 
         class Tally(BaseHTTPRequestHandler):
@@ -40,6 +41,7 @@ class Rig:
 
         class Intake(BaseHTTPRequestHandler):
             def do_POST(self):
+                rig.push_headers.append(dict(self.headers))
                 rig.pushes.append((time.time(), json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))))
                 out = b'{"ok": true}'; self.send_response(rig.intake_status); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
             def log_message(self, *a): pass
