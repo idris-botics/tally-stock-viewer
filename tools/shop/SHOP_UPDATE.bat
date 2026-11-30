@@ -1,4 +1,4 @@
-rem SHOP_UPDATE.bat  version 2026-10-21.2  built on commit 885127b  -  save inside the feeder folder (the one with feeder.py and .env) and double-click
+rem SHOP_UPDATE.bat  version 2026-11-30.1  -  save inside the feeder folder (the one with feeder.py and .env) and double-click
 @echo off
 set "SYS=%SystemRoot%\System32"
 if /i "%~1"=="--run" goto :main
@@ -18,7 +18,7 @@ cd /d "%FOLDER%"
 set "LOG=%FOLDER%SHOP_UPDATE_log.txt" & set "NAMES=%TEMP%\shop_names_%RANDOM%.txt"
 set "SCHTASKS=%SYS%\schtasks.exe" & if defined SHOP_UPDATE_SCHTASKS set "SCHTASKS=%SHOP_UPDATE_SCHTASKS%"
 set "WAITS=240" & if defined SHOP_UPDATE_WAIT_SECONDS set "WAITS=%SHOP_UPDATE_WAIT_SECONDS%"
-set "WHY=" & set "MOVED=" & set "ENVCH=" & set "STOPPED=" & set "STASHED=" & set "BK=" & set "TASK=" & set "OLDFULL=" & set "NEEDROLE=" & set "MANY=" & set "BAD=" & set "MISSING="
+set "WHY=" & set "MOVED=" & set "ENVCH=" & set "STOPPED=" & set "STASHED=" & set "BK=" & set "TASK=" & set "OLDFULL=" & set "NEEDROLE=" & set "MANY=" & set "BAD=" & set "MISSING=" & set "BACKFILL=" & set "STARTNOW="
 > "%LOG%" echo ===== SHOP_UPDATE %DATE% %TIME% in %FOLDER% =====
 call :say "Shop PC feeder update. Details: SHOP_UPDATE_log.txt. Step 1 of 6: checking git and this folder..."
 git --version >nul 2>&1 || (set "WHY=Git is not installed on this PC (the git program was not found)." & goto :fail)
@@ -33,6 +33,9 @@ set "N=0" & for /f %%N in ('%SYS%\findstr.exe /I /C:"MACHINE_ROLE" ".env" ^| %SY
 if "%N%"=="0" set "NEEDROLE=1"
 if not "%N%"=="0" if not "%N%"=="1" (set "WHY=The .env file mentions MACHINE_ROLE %N% times; it must be 0 or exactly one clean line MACHINE_ROLE=feeder." & goto :fail)
 if "%N%"=="1" %SYS%\findstr.exe /B /I /R /C:"MACHINE_ROLE=feeder[ ]*$" ".env" >nul 2>&1 || (set "WHY=The MACHINE_ROLE line in .env is not exactly MACHINE_ROLE=feeder (conflicting, commented out or extra text)." & goto :fail)
+set "BN=0" & for /f %%N in ('%SYS%\findstr.exe /I /B /C:"SALES_BACKFILL=" ".env" ^| %SYS%\find.exe /c /v ""') do set "BN=%%N"
+if not "%BN%"=="0" if not "%BN%"=="1" (set "WHY=The .env file mentions SALES_BACKFILL %BN% times; it must be 0 or exactly one line SALES_BACKFILL=on or SALES_BACKFILL=off." & goto :fail)
+if "%BN%"=="1" %SYS%\findstr.exe /B /I /R /C:"SALES_BACKFILL=on[ ]*$" /C:"SALES_BACKFILL=off[ ]*$" ".env" >nul 2>&1 || (set "WHY=The SALES_BACKFILL line in .env must be exactly SALES_BACKFILL=on or SALES_BACKFILL=off." & goto :fail)
 for /f "usebackq tokens=1,* delims==" %%A in (".env") do if /i "%%A"=="FEEDER_TASK_NAME" set "TASK=%%B"
 set "TASKX=%TASK%" & if defined TASK set TASKX | %SYS%\findstr.exe /R /C:"^TASKX=[A-Za-z0-9_. -][A-Za-z0-9_. -]*$" >nul 2>&1 || (set "WHY=FEEDER_TASK_NAME in .env has odd characters." & goto :fail)
 set "TURL=%TALLY_URL%" & for /f "usebackq tokens=1,* delims==" %%A in (".env") do if /i "%%A"=="TALLY_URL" set "TURL=%%B"
@@ -47,6 +50,8 @@ mkdir "%BK%\data" >nul 2>&1 & copy /y ".env" "%BK%\.env" >nul 2>&1 || (set "WHY=
 for %%E in (".env") do set /a BKKB=%%~zE/1024 & for %%F in ("data\*.json" "data\*.db" "data\*.flag") do call :bk "%%~F"
 if defined BAD (set "WHY=%BAD%" & goto :fail)
 call :say "Backup saved in %BK% : %BKN% files, about %BKKB% KB. Subfolders of data (such as S.S IMAGE) are not copied and never touched."
+call :choosebackfill
+if defined BAD (set "WHY=%BAD%" & goto :fail)
 call :say "Step 4 of 6: finding the scheduled task that runs this feeder..." & if not defined TASK call :findtask
 if defined MANY (set "WHY=More than one scheduled task runs a feeder from this folder. Add a line FEEDER_TASK_NAME=name to .env." & goto :fail)
 if not defined TASK (set "MISSING=1" & set "WHY=Could not find a scheduled task that runs the feeder from this folder. Add a line FEEDER_TASK_NAME=name to .env." & goto :fail)
@@ -96,6 +101,7 @@ pause
 exit /b 0
 :fail
 echo. & call :say "FAILED: %WHY%"
+if "%STARTNOW%"=="1" del "data\sales_sync_backfill_now.flag" >nul 2>&1
 if defined MOVED if "%OLDBR%"=="HEAD" (git checkout -q %OLDFULL% >> "%LOG%" 2>&1 || set "BAD=the previous code could not be put back") else (git checkout -q -B %OLDBR% %OLDFULL% >> "%LOG%" 2>&1 || set "BAD=the previous code could not be put back")
 if defined STASHED git -c user.name=shopupdate -c user.email=shopupdate@example.invalid stash pop -q >> "%LOG%" 2>&1
 if defined ENVCH copy /y "%BK%\.env" ".env" >nul 2>&1 || set "BAD=.env could not be restored from the backup"
@@ -125,6 +131,36 @@ set "ENVCH=1"
 >> ".env" echo.
 >> ".env" echo MACHINE_ROLE=feeder
 %SYS%\findstr.exe /B /I /R /C:"MACHINE_ROLE=feeder[ ]*$" ".env" >nul 2>&1 || set "BAD=Adding MACHINE_ROLE=feeder to .env did not work."
+exit /b 0
+:choosebackfill
+if "%BN%"=="1" for /f "usebackq tokens=1,* delims==" %%A in (".env") do if /i "%%A"=="SALES_BACKFILL" set "BACKFILL=%%B"
+if "%BN%"=="0" call :askbackfill
+if defined BAD exit /b 0
+call :say "Automatic historical sales backfill is set to %BACKFILL%."
+echo.
+%SYS%\choice.exe /C YN /N /M "Start or continue the historical backfill now, even during shop hours? Y=Yes, N=No"
+if errorlevel 2 set "STARTNOW=0"
+if errorlevel 1 if not defined STARTNOW set "STARTNOW=1"
+if not defined STARTNOW (set "BAD=Could not read your manual backfill choice." & exit /b 0)
+if "%STARTNOW%"=="1" (
+  if not exist "data" mkdir "data" >nul 2>&1
+  if not exist "data" (set "BAD=Could not find or create the data folder for the manual sales-history request." & exit /b 0)
+  > "data\sales_sync_backfill_now.flag" echo start
+  if not exist "data\sales_sync_backfill_now.flag" (set "BAD=Could not create the manual sales-history request." & exit /b 0)
+  call :say "Manual historical sales backfill requested. It will proceed at the normal pace, including during shop hours."
+)
+exit /b 0
+:askbackfill
+  echo.
+  echo The automatic history backfill sends up to 365 days of sales and returns, gradually, outside shop hours.
+  %SYS%\choice.exe /C YN /N /M "Enable automatic historical sales backfill? Y=Yes, N=No"
+  if errorlevel 2 set "BACKFILL=off"
+  if errorlevel 1 if not defined BACKFILL set "BACKFILL=on"
+  if not defined BACKFILL (set "BAD=Could not read your automatic sales-history choice." & exit /b 0)
+  set "ENVCH=1"
+  >> ".env" echo.
+  >> ".env" echo SALES_BACKFILL=%BACKFILL%
+  %SYS%\findstr.exe /B /I /R /C:"SALES_BACKFILL=on[ ]*$" /C:"SALES_BACKFILL=off[ ]*$" ".env" >nul 2>&1 || (set "BAD=Saving the SALES_BACKFILL choice in .env did not work." & exit /b 0)
 exit /b 0
 :stash
 git diff HEAD > "%BK%\local_changes.patch" 2>> "%LOG%"

@@ -538,10 +538,14 @@ class Reading(unittest.TestCase):
 class SettingsAndUrl(unittest.TestCase):
     def test_defaults_and_limits(self):
         with mock.patch.dict(os.environ, {}, clear=False):
-            for name in ("SALES_SYNC", "SALES_BACKFILL_DAYS", "SALES_INCREMENTAL_MINUTES", "SALES_NIGHTLY_HOUR"):
+            for name in ("SALES_SYNC", "SALES_BACKFILL", "SALES_BACKFILL_DAYS", "SALES_INCREMENTAL_MINUTES", "SALES_NIGHTLY_HOUR"):
                 os.environ.pop(name, None)
             s = sales_sync.SalesSettings.from_environment()
-        self.assertEqual((s.mode, s.backfill_days, s.incremental_minutes, s.nightly_hour), ("on", 365, 30, 3))
+        self.assertEqual((s.mode, s.backfill_enabled, s.backfill_days, s.incremental_minutes, s.nightly_hour),
+                         ("on", True, 365, 30, 3))
+        for raw, expected in (("on", True), ("OFF", False), ("invalid", True), ("", True)):
+            with mock.patch.dict(os.environ, {"SALES_BACKFILL": raw}):
+                self.assertEqual(sales_sync.SalesSettings.from_environment().backfill_enabled, expected, raw)
         for env, expected in (({"SALES_BACKFILL_DAYS": "9999"}, 400), ({"SALES_BACKFILL_DAYS": "0"}, 1), ({"SALES_BACKFILL_DAYS": "abc"}, 365),
                               ({"SALES_NIGHTLY_HOUR": "30"}, 3), ({"SALES_INCREMENTAL_MINUTES": "0"}, 30), ({"SALES_INCREMENTAL_MINUTES": "45"}, 45)):
             with mock.patch.dict(os.environ, env):
@@ -596,6 +600,43 @@ class StateFile(TempState):
         later = make_sync(self.state_path, StubReader(self.clock), Pusher(), self.clock, backfill_days=100)
         self.assertEqual(later.state["backfill_floor"], "2025-12")
 
+    def test_changing_automatic_backfill_from_off_to_on_starts_the_history(self):
+        reader, pusher = StubReader(self.clock), Pusher()
+        disabled = make_sync(self.state_path, reader, pusher, self.clock, backfill_enabled=False, backfill_days=60)
+        disabled.step()
+        self.assertEqual(disabled.step(), "incremental")
+        self.assertTrue(self.state()["backfill_done"])
+        self.assertFalse(self.state()["backfill_enabled"])
+
+        enabled = make_sync(self.state_path, StubReader(self.clock), Pusher(), self.clock, backfill_enabled=True, backfill_days=60)
+        self.assertFalse(enabled.state["backfill_done"])
+        self.assertTrue(enabled.state["backfill_enabled"])
+        self.assertEqual(enabled.state["backfill_cursor"], "2026-02")
+
+    def test_manual_backfill_runs_during_shop_hours_even_when_automatic_backfill_is_off(self):
+        flag = os.path.join(self.dir, "sales_sync_backfill_now.flag")
+        with mock.patch.object(sales_sync, "MANUAL_BACKFILL_FLAG", flag):
+            sync = make_sync(self.state_path, StubReader(self.clock), Pusher(), self.clock, backfill_enabled=False,
+                             backfill_days=60, incremental_minutes=100000, shop_hours="10:00-19:30")
+            sync.state["last_nightly_day"] = TODAY.isoformat()
+            with open(flag, "w") as handle:
+                handle.write("start")
+
+            self.assertIsNone(sync.step())                                              # request is accepted; first cycle stays idle
+            self.assertTrue(sync.state["manual_backfill"])
+            self.assertEqual(sync.step(), "incremental")                               # current month first
+            self.clock.advance(180)
+            self.assertEqual(sync.step(), "backfill")                                  # 14:33 local, during shop hours
+            self.assertEqual(sync.reader.calls[-1], (2026, 2))
+            self.assertTrue(os.path.exists(flag))                                      # request stays pending until history completes
+            self.clock.advance(180)
+            self.assertIsNone(sync.step())
+            self.clock.advance(180)
+            self.assertEqual(sync.step(), "backfill")
+            self.assertFalse(sync.state["manual_backfill"])
+            self.assertTrue(sync.state["backfill_done"])
+            self.assertFalse(os.path.exists(flag))
+
     def test_a_missing_or_corrupt_state_file_starts_fresh_and_logs_once(self):
         with LogCapture() as log:
             make_sync(self.state_path, StubReader(self.clock), Pusher(), self.clock)
@@ -633,6 +674,17 @@ class Scheduling(TempState):
         self.assertEqual(sync.step(), "incremental")
         self.assertEqual(reader.calls, [(2026, 3)])
         self.assertEqual(pusher.ranges(), [(date(2026, 3, 1), date(2026, 3, 31))])              # the whole calendar month, also the current one
+
+    def test_disabling_long_backfill_keeps_current_month_sync(self):
+        reader, pusher = StubReader(self.clock), Pusher()
+        sync = make_sync(self.state_path, reader, pusher, self.clock, backfill_enabled=False, backfill_days=60,
+                         incremental_minutes=100000)
+        sync.state["last_nightly_day"] = TODAY.isoformat()
+        labels = self.run_cycles(sync, 10)
+        self.assertIn("incremental", labels)
+        self.assertNotIn("backfill", labels)
+        self.assertEqual(reader.calls, [(2026, 3)])
+        self.assertEqual(pusher.months(), ["2026-03"])
 
     def test_at_most_one_step_per_cycle_and_the_order_is_incremental_backfill_nightly(self):
         reader, pusher = StubReader(self.clock), Pusher()
@@ -1906,7 +1958,7 @@ class Files(unittest.TestCase):
     def test_the_guide_exists_and_covers_what_the_owner_needs(self):
         text = open(os.path.join(ROOT, "docs", "SALES_SYNC.md"), encoding="utf-8").read()
         for needed in ("SALES_PROBE.bat", "SALES_LOCAL_CHECK.bat", "SALES_SYNC=off", "SALES_SYNC=dryrun", "NEVER", "409", "404", "422", "newest",
-                       "sales_sync_state.json", "SALES_BACKFILL_DAYS", "SALES_INCREMENTAL_MINUTES", "SALES_NIGHTLY_HOUR", "9000", "calendar month",
+                       "sales_sync_state.json", "SALES_BACKFILL", "SALES_BACKFILL_DAYS", "SALES_INCREMENTAL_MINUTES", "SALES_NIGHTLY_HOUR", "9000", "calendar month",
                        "Stock Summary", "Outwards", "unchanged, no push", "SHOP_UPDATE.bat", "company pin", "Educational"):
             self.assertIn(needed, text)
         for gone in ("31-day", "31 days", "date range", "SVFROMDATE", "test-token-local"):

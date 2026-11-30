@@ -34,6 +34,7 @@ logger = logging.getLogger("feeder")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "data", "sales_sync_state.json")
+MANUAL_BACKFILL_FLAG = os.path.join(BASE_DIR, "data", "sales_sync_backfill_now.flag")
 STATE_VERSION = 2
 
 NIGHTLY_MONTHS = 3                    # nightly re-reads the current month and the 2 before it
@@ -51,7 +52,7 @@ PAUSE_409_SECONDS = 24 * 3600
 MAX_BACKOFF_CYCLES = 60
 LOG_AGAIN_SECONDS = 3600
 
-STATE_KEYS = ("version", "backfill_done", "backfill_cursor", "backfill_floor", "months", "last_incremental_utc", "last_nightly_day",
+STATE_KEYS = ("version", "backfill_enabled", "manual_backfill", "backfill_done", "backfill_cursor", "backfill_floor", "months", "last_incremental_utc", "last_nightly_day",
               "company", "website_missing_until_utc", "blocked_until_utc", "fail_streak")
 _MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 
@@ -59,6 +60,7 @@ _MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 @dataclass
 class SalesSettings:
     mode: str = "on"                  # on | off | dryrun
+    backfill_enabled: bool = True
     backfill_days: int = 365
     incremental_minutes: int = 30
     nightly_hour: int = 3
@@ -78,6 +80,9 @@ class SalesSettings:
         mode = os.environ.get("SALES_SYNC", "on").strip().lower()
         if mode not in ("on", "off", "dryrun"):
             mode = "on"
+        backfill = os.environ.get("SALES_BACKFILL", "on").strip().lower()
+        if backfill not in ("on", "off"):
+            backfill = "on"
         try:
             nightly = int(float(os.environ.get("SALES_NIGHTLY_HOUR", "").strip()))
         except ValueError:
@@ -89,6 +94,7 @@ class SalesSettings:
             hours = DEFAULT_SHOP_HOURS
         return cls(
             mode=mode,
+            backfill_enabled=backfill == "on",
             backfill_days=number("SALES_BACKFILL_DAYS", 365, 1, 400),
             incremental_minutes=number("SALES_INCREMENTAL_MINUTES", 30, 1, 1440, too_low_means_default=True),
             nightly_hour=nightly if 0 <= nightly <= 23 else 3,
@@ -198,6 +204,8 @@ def _state_is_valid(data):
     if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
         return False
     checks = {
+        "backfill_enabled": lambda v: isinstance(v, bool),
+        "manual_backfill": lambda v: isinstance(v, bool),
         "backfill_done": lambda v: isinstance(v, bool),
         "backfill_cursor": _is_month, "backfill_floor": _is_month, "months": _months_are_valid,
         "last_incremental_utc": lambda v: v is None or _parse_utc(v) is not None,
@@ -251,6 +259,7 @@ class SalesSync:
         self._stock_moved = True                        # the very first current-month read happens at once
         self._last_logged = {}
         self._off_logged = False
+        self._manual_flag_mtime = None
         self.state = self._load_state()                 # the REAL state: only a real ("on") step ever changes or saves it
         self._dry_state = None                          # a dry run walks this throw-away copy instead
 
@@ -272,7 +281,8 @@ class SalesSync:
         floor_day = today - timedelta(days=self.settings.backfill_days)
         floor = (floor_day.year, floor_day.month)
         cursor = previous_month(today.year, today.month)
-        return {"version": STATE_VERSION, "backfill_done": cursor < floor, "backfill_cursor": month_key(*cursor),
+        return {"version": STATE_VERSION, "backfill_enabled": self.settings.backfill_enabled, "manual_backfill": False,
+                "backfill_done": not self.settings.backfill_enabled or cursor < floor, "backfill_cursor": month_key(*cursor),
                 "backfill_floor": month_key(*floor), "months": {}, "last_incremental_utc": None, "last_nightly_day": None,
                 "company": None, "website_missing_until_utc": None, "blocked_until_utc": None, "fail_streak": 0}
 
@@ -288,7 +298,18 @@ class SalesSync:
         if not _state_is_valid(data):                     # unreadable, damaged or another version: start fresh (no migration)
             logger.info("Sales sync: state file unreadable, starting fresh")
             return fresh
+        was_enabled = data.get("backfill_enabled", True)
         fresh.update({key: data[key] for key in STATE_KEYS if key in data})
+        if self.settings.backfill_enabled and not was_enabled:
+            fresh_state = self._fresh_state()
+            for key in ("backfill_enabled", "backfill_done", "backfill_cursor", "backfill_floor"):
+                fresh[key] = fresh_state[key]
+        elif not self.settings.backfill_enabled:
+            fresh["backfill_enabled"] = False
+            if not fresh["manual_backfill"]:
+                fresh["backfill_done"] = True
+        if fresh["manual_backfill"]:
+            fresh["backfill_done"] = False
         return fresh
 
     def _save_state(self):
@@ -315,6 +336,7 @@ class SalesSync:
                 logger.info("Sales sync: off")
             return None
         if self.settings.mode != "dryrun":
+            self._activate_manual_backfill()
             if self._dry_state is not None:              # just switched from a dry run: forget everything it did
                 self._dry_state = None
                 self._skip_cycles, self._since_month, self._interval_factor, self._stock_moved = 0, MIN_CYCLES_BETWEEN_MONTHS, 1, True
@@ -342,13 +364,33 @@ class SalesSync:
         local = self.clock.local_now()
         if self._incremental_due(now):
             label = "incremental"
-        elif not self.state["backfill_done"] and self._since_month >= MIN_CYCLES_BETWEEN_MONTHS and not self._shop_is_open(local):
+        elif ((self.settings.backfill_enabled or self.state["manual_backfill"])
+              and not self.state["backfill_done"]
+              and self._since_month >= MIN_CYCLES_BETWEEN_MONTHS
+              and (self.state["manual_backfill"] or not self._shop_is_open(local))):
             label = "backfill"
         elif self._nightly_due(local) and not self._shop_is_open(local):
             label = "nightly"
         else:
             return None
         return self._run(label, now, local.date())
+
+    def _activate_manual_backfill(self):
+        try:
+            mtime = os.stat(MANUAL_BACKFILL_FLAG).st_mtime_ns
+        except OSError:
+            return
+        self._manual_flag_mtime = mtime
+        if self.state["manual_backfill"]:
+            return
+        if self.state["backfill_done"]:
+            fresh = self._fresh_state()
+            for key in ("backfill_cursor", "backfill_floor"):
+                self.state[key] = fresh[key]
+        self.state["manual_backfill"] = True
+        self.state["backfill_done"] = False
+        logger.info("Sales sync: manual history backfill requested; it may run during shop hours")
+        self._save_state()
 
     def _paused(self, now):
         for key in ("website_missing_until_utc", "blocked_until_utc"):
@@ -450,9 +492,30 @@ class SalesSync:
             self.state["backfill_cursor"] = month_key(*cursor)
             if cursor < parse_month(self.state["backfill_floor"]):
                 self.state["backfill_done"] = True
+                if self.state["manual_backfill"]:
+                    self.state["manual_backfill"] = False
+                    self._clear_manual_backfill_flag()
                 logger.info("Sales sync: backfill complete (%d days)", self.settings.backfill_days)
         self._save_state()
         return label
+
+    def _clear_manual_backfill_flag(self):
+        try:
+            current = os.stat(MANUAL_BACKFILL_FLAG).st_mtime_ns
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self._log_limited("manual_flag", "Sales sync: could not check the manual backfill request (%s)", type(exc).__name__,
+                              level=logging.WARNING)
+            return
+        if self._manual_flag_mtime is not None and current != self._manual_flag_mtime:
+            return
+        try:
+            os.remove(MANUAL_BACKFILL_FLAG)
+            logger.info("Sales sync: manual backfill request cleared")
+        except OSError as exc:
+            self._log_limited("manual_flag", "Sales sync: could not clear the manual backfill request (%s)", type(exc).__name__,
+                              level=logging.WARNING)
 
     def _sync_month(self, label, year, month, now):
         """Reads one calendar month from Tally and pushes it unless it is unchanged. True when the month is dealt with, False when it
