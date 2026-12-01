@@ -410,7 +410,7 @@ class PhoneUi(unittest.TestCase):
     def test_the_history_note_shows_while_the_history_is_still_loading_and_goes_when_it_reaches_the_window(self):
         page = self.open("phone-390", "needs")              # the fixture's sales start 10 days ago, the window is 90 days, no coverage is recorded
         self.assertEqual(page.locator("#historyNote").count(), 1)
-        self.assertEqual(page.inner_text("#historyNote"), f"Based on sales since {day(10)}. Older history is still loading.")
+        self.assertEqual(page.inner_text("#historyNote"), "Based on sales since 10 Mar 2026. Older history is still loading.")       # dates a person reads
         self.assertGreater(page.locator("#panel .bin").count(), 0)                    # the lists are still there below it
         self.meta(sales_covered_from=day(200))              # the shop's pushes reached back far enough
         page = self.open("phone-390", "needs")

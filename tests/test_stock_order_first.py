@@ -144,6 +144,116 @@ class SoldAgain(V2Base):
         self.assertEqual([self.app_module._stock_again_group(u) for u in (1, 2, 3, 4, 5, 9, 10, 400)], [0, 1, 2, 2, 3, 3, 4, 4])
 
 
+class SoldAgainWhenInStock(SoldAgain):
+    """With purchases the stock on a past date can be rebuilt, and only dates with the design in stock are counted."""
+
+    def buy(self, name, qty, days_ago):
+        self.counter += 1
+        self.sql("INSERT INTO purchase_lines VALUES (?, ?, 'purchase', ?, ?, ?)", (f"p{self.counter:07x}", day(days_ago), name.upper(), name, qty))
+
+    def setUp(self):
+        super().setUp()
+        self.sql("DELETE FROM purchase_lines")
+
+    def shop(self, bought_from=199):
+        """The regulars are bought as they sell and 5 are on the shelf today. Each one-off design was bought the day its
+        single piece sold (so it never had anything to sell afterwards)."""
+        self.fill()
+        for n in range(1, 31):
+            self.in_stock(self.item("CARA", n), 5)
+            for ago in range(0, 181, 30):
+                self.buy(self.item("CARA", n), 4, ago)
+            self.buy(self.item("CARA", n), 5, 190)
+        for n in range(31, 61):
+            self.buy(self.item("CARA", n), 1, 121)
+        self.buy("FIRST PURCHASE", 1, bought_from)
+        self.app_module._stock_mgmt_cache_clear()
+
+    def test_only_dates_with_stock_count(self):
+        self.shop()
+        got = self.get("first")["sell_again"]
+        self.assertTrue(got["in_stock_only"])
+        figures = {g["label"]: (g["percent"], g["seen"]) for g in got["groups"]}
+        self.assertEqual(figures["10 or more"][0], 100)
+        self.assertEqual(figures["1"], (None, 0))          # after their one sale the one-offs never had stock: nothing to learn
+
+    def test_purchases_that_start_too_late_are_not_used(self):
+        self.fill()
+        self.buy(self.item("CARA", 1), 4, 5)
+        self.app_module._stock_mgmt_cache_clear()
+        got = self.get("first")["sell_again"]
+        self.assertFalse(got["in_stock_only"])
+        self.assertEqual({g["label"]: g["percent"] for g in got["groups"]}["1"], 0)
+
+    def test_purchases_that_do_not_add_up_are_not_used(self):
+        self.fill()                                          # far more sold than ever bought or left on the shelf
+        self.buy(self.item("CARA", 1), 1, 199)
+        self.buy(self.item("CARA", 1), 1, 2)
+        for n in range(1, 31):                               # bought only today: rebuilt stock goes below zero everywhere
+            self.buy(self.item("CARA", n), 500, 0)
+        self.app_module._stock_mgmt_cache_clear()
+        self.assertFalse(self.get("first")["sell_again"]["in_stock_only"])
+
+    # the parent's own cases are run once, by the parent
+    test_it_learns_how_often_each_kind_of_design_sold_again = test_a_short_history_says_nothing = None
+    test_a_group_with_too_few_cases_gives_no_figure = test_the_figures_follow_the_sales_when_they_change = None
+    test_a_share_never_falls_as_sales_rise = None
+
+
+class PuttingAReceivedOrderRight(V2Base):
+    def setUp(self):
+        super().setUp()
+        self.name = self.item("CARA", 1)
+        self.sql("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc, expected_date, status, received_at_utc, qty_received, note) "
+                 "VALUES (?, ?, 5, '2026-03-01T05:00:00', '2026-03-25', 'received', '2026-03-19T05:00:00', 2, 'red')", (self.name.upper(), self.name))
+        self.order_id = self.db_one("SELECT MAX(id) FROM restock_orders")
+
+    def act(self, action, client=None):
+        return (client or self.admin).post(BASE + "/orders", json={"action": action, "id": self.order_id})
+
+    def orders(self):
+        with self.db.get_connection() as conn:
+            return [tuple(r) for r in conn.execute("SELECT qty_ordered, status, qty_received, expected_date, note, ordered_at_utc FROM restock_orders ORDER BY id")]
+
+    def test_keep_waiting_for_the_rest_splits_the_order_and_undo_joins_it_again(self):
+        response = self.act("rest")
+        self.assertEqual((response.status_code, response.get_json()["waiting_for"]), (200, 3))
+        self.assertEqual(self.orders(), [(2, "received", 2, "2026-03-25", "red", "2026-03-01T05:00:00"),
+                                         (3, "ordered", None, "2026-03-25", "red", "2026-03-01T05:00:00")])
+        self.assertEqual(self.act("rest").status_code, 409)                     # nothing is missing from the first part now
+        self.assertEqual(self.admin.post(BASE + "/orders", json={"action": "undo"}).status_code, 200)
+        self.assertEqual(self.orders(), [(5, "received", 2, "2026-03-25", "red", "2026-03-01T05:00:00")])
+
+    def test_not_arrived_opens_the_whole_order_and_undo_marks_it_received_again(self):
+        self.assertEqual(self.act("reopen").get_json()["waiting_for"], 5)
+        self.assertEqual(self.orders()[0][:3], (5, "ordered", None))
+        self.assertEqual(self.act("reopen").status_code, 409)
+        self.admin.post(BASE + "/orders", json={"action": "undo"})
+        self.assertEqual(self.orders()[0][:3], (5, "received", 2))
+
+    def test_bad_requests_and_other_people(self):
+        self.assertEqual(self.admin.post(BASE + "/orders", json={"action": "rest"}).status_code, 400)
+        self.assertEqual(self.admin.post(BASE + "/orders", json={"action": "reopen", "id": 999999}).status_code, 404)
+        for client in (self.anon, self.dealer):
+            self.assertNotEqual(self.act("reopen", client).status_code, 200)
+        self.assertEqual(self.orders()[0][1], "received")
+
+
+class TheOrderListShowsWhatIsThere(V2Base):
+    def test_each_line_has_the_stock_now_and_the_sales_of_90_days(self):
+        name = self.item("CARA", 1)
+        self.sale(name, 4, 10); self.sale(name, 9, 120); self.in_stock(name, 2)
+        self.admin.post(BASE + "/draft", json={"action": "add", "item_name": name, "qty": 1})
+        data = self.admin.get(BASE + "/data", query_string={"tab": "order"}).get_json()
+        item = data["groups"][0]["items"][0]
+        self.assertEqual((item["in_stock"], item["sold_90"]), (2, 4))
+
+    def test_without_sales_it_does_not_claim_nothing_sold(self):
+        self.admin.post(BASE + "/draft", json={"action": "add", "item_name": self.item("CARA", 2), "qty": 1})
+        item = self.admin.get(BASE + "/data", query_string={"tab": "order"}).get_json()["groups"][0]["items"][0]
+        self.assertIsNone(item["sold_90"])
+
+
 class LastYear(V2Base):
     def figures(self):
         return {r["item_name"]: r["last_year"] for r in self.get("sold")["rows"]}
@@ -237,6 +347,9 @@ class SlowStockOrderAndFilter(V2Base):
         self.assertEqual(data["sales_since"], day(200))
         two = self.slow(min_qty=2)
         self.assertEqual((two["summary"]["designs"], two["summary"]["pieces"], two["total"]), (2, 13, 2))
+
+    def test_half_a_year_can_be_asked_for(self):
+        self.assertEqual([r["item_name"] for r in self.slow(days=180)["rows"]], [self.item("CARA", 3)])
 
     def test_odd_values_are_refused(self):
         for params in ({"sort": "name"}, {"min_qty": 0}, {"min_qty": 3}):

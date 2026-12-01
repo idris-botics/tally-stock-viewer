@@ -6590,6 +6590,7 @@ STOCK_AGAIN_STEP_DAYS = 7             # one past date a week
 STOCK_AGAIN_MIN_DATES = 4             # fewer past dates than this: say nothing yet
 STOCK_AGAIN_MAX_DATES = 53
 STOCK_AGAIN_MIN_SEEN = 100            # a group needs this many cases before its share is shown
+STOCK_AGAIN_MAX_GAPS = 0.03           # more past dates than this share rebuilding to negative stock: the purchases are not to be trusted
 STOCK_AGAIN_GROUPS = ((1, "1"), (2, "2"), (3, "3 or 4"), (5, "5 to 9"), (10, "10 or more"))     # (lowest units, label)
 
 
@@ -6620,7 +6621,8 @@ def _stock_sell_again(conn, covered_from):
     the last push the site accepted, which changes even when a push replaces rows by the same number of rows."""
     signature = tuple(conn.execute("SELECT (SELECT COUNT(*) FROM sales_lines), (SELECT MAX(rowid) FROM sales_lines), "
                                    "(SELECT MIN(day) FROM sales_lines), (SELECT MAX(day) FROM sales_lines)").fetchone())
-    signature += (_capture_meta_get(conn, "sales_last_accepted"), covered_from)
+    signature += tuple(conn.execute("SELECT (SELECT COUNT(*) FROM purchase_lines), (SELECT MAX(rowid) FROM purchase_lines)").fetchone())
+    signature += (_capture_meta_get(conn, "sales_last_accepted"), _capture_meta_get(conn, "purchases_last_accepted"), covered_from)
     with _STOCK_MGMT_LOCK:
         if _stock_again_cache["signature"] == signature:
             return _stock_again_cache["value"]
@@ -6630,10 +6632,31 @@ def _stock_sell_again(conn, covered_from):
     return value
 
 
+def _stock_bought_since(conn, since, last_sale_day):
+    """{item_key: (days, running net bought)} from `since`, when the purchases are complete enough to rebuild past stock:
+    they reach back to (about) `since` and are as recent as the sales. Else None."""
+    first, last = conn.execute("SELECT MIN(day), MAX(day) FROM purchase_lines").fetchone()
+    if not first or _ordinal(first) > _ordinal(since) + 45 or _ordinal(last) < _ordinal(last_sale_day) - 21:
+        return None
+    found = {}
+    for key, day, net in conn.execute("SELECT item_key, day, SUM(CASE WHEN kind = 'purchase' THEN qty ELSE -qty END) FROM purchase_lines "
+                                      "WHERE day >= ? GROUP BY item_key, day ORDER BY item_key, day", (since,)):
+        days, running = found.setdefault(key, ([], [0]))
+        days.append(_ordinal(day))
+        running.append(running[-1] + net)
+    return found
+
+
 def _stock_sell_again_compute(conn, covered_from):
     """Of the designs that had sold N units in the 90 days before a past date, what share sold again in the 30 days from
     it. Looked at once a week, and only where both stretches lie inside the sales history. None while that history is too
-    short. The stock on those past dates is not known, so a design that had nothing to sell counts as "not sold again"."""
+    short.
+
+    With complete purchases the stock on a past date can be rebuilt (today's stock, less what was bought since, plus what
+    was sold since), and only dates on which the design WAS in stock are counted: "if you have it, how often does it
+    sell". Without them a design that had nothing to sell counts as "not sold again", which makes the shares too low
+    ("in_stock_only" says which of the two was done). Checked on the shop's April to November 2026: 0.4% of designs
+    rebuilt to a negative stock."""
     from bisect import bisect_left
     from itertools import groupby
 
@@ -6648,9 +6671,14 @@ def _stock_sell_again_compute(conn, covered_from):
     if len(cutoffs) < STOCK_AGAIN_MIN_DATES:
         return None
     since = datetime.fromordinal(cutoffs[-1] - STOCK_AGAIN_PAST_DAYS).date().isoformat()
+    # two tallies: every case, and only the cases where the design was in stock on that date
     seen, again = [0] * len(STOCK_AGAIN_GROUPS), [0] * len(STOCK_AGAIN_GROUPS)
+    held, held_again = [0] * len(STOCK_AGAIN_GROUPS), [0] * len(STOCK_AGAIN_GROUPS)
+    cases = gaps = 0
+    bought = _stock_bought_since(conn, since, last_day)
+    stock_now = {key: qty for key, qty in conn.execute("SELECT item_key, qty FROM stock_state")} if bought is not None else {}
     rows = conn.execute(f"SELECT item_key, day, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? GROUP BY item_key, day ORDER BY item_key, day", (since,))
-    for _key, lines in groupby(rows, key=lambda row: row[0]):      # one design at a time: only its own days are held
+    for item, lines in groupby(rows, key=lambda row: row[0]):      # one design at a time: only its own days are held
         days, running = [], [0]
         for _item, day_text, net in lines:
             days.append(_ordinal(day_text))
@@ -6661,14 +6689,25 @@ def _stock_sell_again_compute(conn, covered_from):
             if units <= 0:
                 continue
             group = _stock_again_group(units)
+            sold_again = running[bisect_left(days, cutoff + STOCK_AGAIN_DAYS)] - running[middle] > 0
             seen[group] += 1
-            if running[bisect_left(days, cutoff + STOCK_AGAIN_DAYS)] - running[middle] > 0:
-                again[group] += 1
+            again[group] += sold_again
+            if bought is not None:
+                bought_days, bought_running = bought.get(item, ([], [0]))
+                level = stock_now.get(item, 0) - (bought_running[-1] - bought_running[bisect_left(bought_days, cutoff)]) + (running[-1] - running[middle])
+                cases += 1
+                gaps += level < 0
+                if level > 0:
+                    held[group] += 1
+                    held_again[group] += sold_again
+    in_stock_only = bought is not None and cases > 0 and gaps <= STOCK_AGAIN_MAX_GAPS * cases and any(n >= STOCK_AGAIN_MIN_SEEN for n in held)
+    if in_stock_only:
+        seen, again = held, held_again
     enough = [i for i in range(len(seen)) if seen[i] >= STOCK_AGAIN_MIN_SEEN]
     if not enough:
         return None
     shares = dict(zip(enough, _stock_never_falling([(again[i] / seen[i], seen[i]) for i in enough])))
-    return {"dates": len(cutoffs), "days": STOCK_AGAIN_DAYS, "past_days": STOCK_AGAIN_PAST_DAYS,
+    return {"dates": len(cutoffs), "days": STOCK_AGAIN_DAYS, "past_days": STOCK_AGAIN_PAST_DAYS, "in_stock_only": in_stock_only,
             "groups": [{"label": label, "percent": int(shares[i] * 100 + 0.5) if i in shares else None, "seen": seen[i]}
                        for i, (_lowest, label) in enumerate(STOCK_AGAIN_GROUPS)]}
 
@@ -6896,6 +6935,14 @@ def _stock_tab_order(conn):
     for key, name, qty, note in draft:
         grouped.setdefault(_stock_group_name(key, name, catalogue, categories), []).append({
             "item_key": key, "item_name": name, "qty": qty, "note": note or "", "has_open_order": key in orders})
+    state = _stock_state_map(conn)
+    recent = {key: max(0, net) for key, net in conn.execute(
+        f"SELECT item_key, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? GROUP BY item_key", (_ist_day_minus(89),))} if draft else {}
+    has_sales = conn.execute("SELECT 1 FROM sales_lines LIMIT 1").fetchone() is not None
+    for items in grouped.values():
+        for item in items:
+            item["in_stock"] = state[item["item_key"]][1] if item["item_key"] in state else 0
+            item["sold_90"] = recent.get(item["item_key"], 0) if has_sales else None
     special = ("No category yet", "Other")
     order = sorted((g for g in grouped if g not in special), key=str.casefold) + [g for g in special if g in grouped]
     groups = [{"name": g, "items": grouped[g]} for g in order]
@@ -7017,8 +7064,8 @@ def _stock_mgmt_args():
     if section not in STOCK_NEEDS_SECTIONS:
         raise _StockMgmtError("Unknown section")
     days = args.get("days", 60, type=int)
-    if days not in (60, 90):
-        raise _StockMgmtError("Days must be 60 or 90")
+    if days not in (60, 90, 180):
+        raise _StockMgmtError("Days must be 60, 90 or 180")
     block = args.get("block", "")
     if block not in ("", "car_items"):
         raise _StockMgmtError("Unknown block")
@@ -7411,6 +7458,12 @@ def _stock_undo(conn):
     elif kind == "import":
         conn.executemany("DELETE FROM restock_orders WHERE id = ? AND status = 'ordered'",     # received since: left alone
                          [(order_id,) for order_id in action.get("order_ids", [])])
+    elif kind == "reopen":
+        conn.execute("UPDATE restock_orders SET status = 'received', received_at_utc = ?, qty_received = ? WHERE id = ? AND status = 'ordered'",
+                     (action.get("received_at"), action.get("qty_received"), action["id"]))
+    elif kind == "rest":
+        if conn.execute("DELETE FROM restock_orders WHERE id = ? AND status = 'ordered'", (action["new_id"],)).rowcount:
+            conn.execute("UPDATE restock_orders SET qty_ordered = ? WHERE id = ?", (action["qty_ordered"], action["id"]))
     elif kind in ("receive", "cancel"):
         conn.execute("UPDATE restock_orders SET status = 'ordered', received_at_utc = NULL, qty_received = NULL WHERE id = ?", (action["id"],))
     elif kind == "expected":
@@ -7419,17 +7472,43 @@ def _stock_undo(conn):
     return {"undone": kind}
 
 
+def _stock_reopen_order(conn, order_id, only_rest):
+    """For an order shown as received. The site marks an order received whenever that design's stock goes up, which can be
+    only part of it, or no delivery at all (a customer's return). only_rest keeps waiting for the pieces still missing;
+    otherwise the whole order is open again."""
+    row = conn.execute("SELECT item_key, item_name, qty_ordered, ordered_at_utc, expected_date, status, received_at_utc, qty_received, note "
+                       "FROM restock_orders WHERE id = ?", (order_id,)).fetchone()
+    if row is None:
+        raise _StockMgmtError("That order was not found", 404)
+    key, name, qty_ordered, ordered_at, expected, status, received_at, qty_received, note = tuple(row)
+    if status != "received":
+        raise _StockMgmtError("Only an order shown as received can be put back", 409)
+    if only_rest:
+        missing = qty_ordered - (qty_received or 0)
+        if missing <= 0:
+            raise _StockMgmtError("Nothing of that order is still missing", 409)
+        new_id = conn.execute(
+            "INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc, expected_date, status, note) "
+            "VALUES (?, ?, ?, ?, ?, 'ordered', ?)", (key, name, missing, ordered_at, expected, note)).lastrowid
+        conn.execute("UPDATE restock_orders SET qty_ordered = ? WHERE id = ?", (qty_received, order_id))
+        _stock_set_last_action(conn, {"type": "rest", "id": order_id, "new_id": new_id, "qty_ordered": qty_ordered})
+        return {"waiting_for": missing}
+    conn.execute("UPDATE restock_orders SET status = 'ordered', received_at_utc = NULL, qty_received = NULL WHERE id = ?", (order_id,))
+    _stock_set_last_action(conn, {"type": "reopen", "id": order_id, "received_at": received_at, "qty_received": qty_received})
+    return {"waiting_for": qty_ordered}
+
+
 @app.route("/admin/stock_mgmt/orders", methods=["POST"])
 @admin_required
 def stock_mgmt_orders():
-    """Orders. {"action": "place"|"receive"|"cancel"|"expected"|"undo", ...}"""
+    """Orders. {"action": "place"|"receive"|"cancel"|"expected"|"reopen"|"rest"|"undo", ...}"""
     try:
         body = _stock_mgmt_json_body()
         action = body.get("action")
-        if action not in ("place", "receive", "cancel", "expected", "undo"):
+        if action not in ("place", "receive", "cancel", "expected", "reopen", "rest", "undo"):
             raise _StockMgmtError("Unknown action")
         order_id = qty_received = expected = None
-        if action in ("receive", "cancel", "expected"):
+        if action in ("receive", "cancel", "expected", "reopen", "rest"):
             order_id = _stock_whole(body.get("id"), 1, 2 ** 31)
             if order_id is None:
                 raise _StockMgmtError("Order number is missing")
@@ -7444,6 +7523,8 @@ def stock_mgmt_orders():
                 result = _stock_place_orders(conn, body)
             elif action == "undo":
                 result = _stock_undo(conn)
+            elif action in ("reopen", "rest"):
+                result = _stock_reopen_order(conn, order_id, action == "rest")
             else:
                 _id, status, qty_ordered, previous_expected = _stock_order_row(conn, order_id)
                 if status != "ordered":
