@@ -200,6 +200,32 @@ class Sending(unittest.TestCase):
         self.assertEqual(sync.waiting()[0], ("sales", "2026-04"))
 
 
+class TheLocalCheckTool(unittest.TestCase):
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def test_it_only_talks_to_this_laptop_and_never_reads_the_env_file(self):
+        import importlib.util
+        path = os.path.join(self.ROOT, "tools", "dev", "feeder_local_check.py")
+        spec = importlib.util.spec_from_file_location("feeder_local_check", path)
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        lines = []
+        self.assertEqual(tool.main(["--tally-url", "http://tally.example.com:9000"], out=lines.append), 2)
+        self.assertIn("only talks to the Tally on this laptop", lines[0])
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("SVCURRENTCOMPANY", text)
+        self.assertNotIn("open(os.path.join(ROOT, \".env\")", text)
+        self.assertIn("CLOUD_SYNC_URL={base}", text)                         # the feeder's only address is the throw-away site
+
+    def test_the_launcher_is_plain_ascii_and_checks_what_it_needs(self):
+        with open(os.path.join(self.ROOT, "tools", "dev", "FEEDER_LOCAL_CHECK.bat"), "rb") as handle:
+            raw = handle.read()
+        raw.decode("ascii")
+        self.assertIn(b"tools\\dev\\feeder_local_check.py", raw)
+        self.assertIn(b".venv\\Scripts\\python.exe", raw)
+
+
 class TheFeederItself(unittest.TestCase):
     """The real feeder against a pretend Tally: with an older year selected, not one stock push leaves the PC."""
 

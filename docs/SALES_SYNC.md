@@ -68,6 +68,10 @@ How it stays safe:
 
 Smaller requests do not make Tally much quicker, because most of the time goes before it returns anything. Measured on a copy of the company on a laptop (October 2026, 1 December 2026, middle of three runs): a request that matched nothing took 1.7 s, one day 1.9 s, one week 2.1 s, the whole month (372 slips) 2.3 s. Asking day by day would take about 25 times as long in total for the same month. So the load is spread out in **time** instead. The shop PC may be slower than the laptop: the log shows how long each read took.
 
+## Check the whole feeder on your laptop before a release
+
+Double-click `tools\dev\FEEDER_LOCAL_CHECK.bat` with Tally open (company loaded, HTTP server on port 9000). It runs the **real feeder** against your Tally and a throw-away copy of the website, waits (about 8 minutes) until the sales and purchase histories are sent, then reads every month from Tally itself and compares units by month. The last line says `OVERALL: PASS` or `OVERALL: FAIL`, and `Nothing was sent to any real website.` Checked on 2 December 2026: every month identical, 2,858 stock designs, no warnings.
+
 ## Check it on your laptop (no settings to edit)
 
 Open the company in Tally Prime. A copy of the real company is fine: Tally Prime Educational only limits **entering** vouchers to the 1st, 2nd and last day of a month; reading old vouchers works. Switch on its HTTP server on port 9000.
