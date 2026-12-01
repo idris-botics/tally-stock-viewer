@@ -346,7 +346,7 @@
         return row.sold_90 >= 9 && row.repeat_90 ? chip("about " + monthly + " a month", "warn", "A third of what it sold in the last 90 days. If this is more than you keep, consider keeping more of it.") : null;
     }
     function firstRow(row) {
-        var chips = [row.in_stock > 0 ? chip("only 1 left", "warn", "One piece is left in stock") : chip("none left", "bad", "Not in stock now"),
+        var chips = [row.in_stock > 0 ? chip("only 1 left", "warn", "One piece is left in stock") : chip(row.sold_out_since ? "none left since " + when(row.sold_out_since) : "none left", "bad", "Not in stock now"),
             chip("sold " + row.sold + " in 90 days", "", "Units sold minus units returned in the last 90 days"), monthlyChip(row), lastYearChip(row),
             row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, boughtChip(row), orderChip(row.open_order)];
         return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }),
