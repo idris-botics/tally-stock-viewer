@@ -120,6 +120,15 @@ class OlderYears(StreamBase):
         self.assertEqual(self.days(), ["2025-12-05", "2025-12-20", "2026-01-10"])
         self.assertEqual(self.meta("sales_older_until"), "2025-12-19")
 
+    def test_each_stream_is_held_to_its_own_first_day(self):
+        self.current()                                                                  # sales begin on 10 January
+        self.assertEqual(self.buy(body([bought(d="2026-01-02")], "2026-01-01", "2026-01-31")).status_code, 200)   # purchases begin on the 2nd
+        older_sales = self.older([line(v="bbbbbbbb", d="2026-01-05")], "2026-01-01", "2026-01-09")
+        self.assertEqual(older_sales.status_code, 200, older_sales.get_data(as_text=True))       # fine: sales only begin on the 10th
+        older_buys = self.buy(dict(body([bought(v="eeeeeeee", d="2026-01-01")], "2026-01-01", "2026-01-01", company=H2), older=True))
+        self.assertEqual(older_buys.status_code, 200, older_buys.get_data(as_text=True))
+        self.assertEqual(self.buy(dict(body([bought(v="ffffffff", d="2026-01-02")], "2026-01-01", "2026-01-02", company=H2), older=True)).status_code, 409)
+
     def test_older_purchases_too(self):
         self.current()
         self.buy(body([bought()]))

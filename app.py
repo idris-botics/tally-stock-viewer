@@ -7887,7 +7887,7 @@ def _first_current_day(conn, table, stream):
     return conn.execute(f"SELECT MIN(day) FROM {table} WHERE day > ?", (older_until,)).fetchone()[0]
 
 
-def _older_year_refusal(conn, pinned, clean):
+def _older_year_refusal(conn, pinned, clean, stream="sales"):
     """Why a push for an older year cannot be taken, or None. An older year is another Tally company (the shop starts a
     new one each year). It may only add days BEFORE the current company's own lines, so it can never change them."""
     if not pinned:
@@ -7896,9 +7896,11 @@ def _older_year_refusal(conn, pinned, clean):
         return "this is the current company, not an older year", 409
     if not clean["rows"]:
         return "an older year push must have lines", 422
-    starts = [day for day in (_first_current_day(conn, "sales_lines", "sales"),
-                              _first_current_day(conn, "purchase_lines", "purchases")) if day]
-    if not starts or clean["to"] >= min(starts):
+    # before the current company's own first line of THIS stream (the two can begin on different days); a stream with none
+    # yet is held to the other one's start
+    order = (("sales_lines", "sales"), ("purchase_lines", "purchases")) if stream == "sales" else (("purchase_lines", "purchases"), ("sales_lines", "sales"))
+    start = next((day for day in (_first_current_day(conn, table, name) for table, name in order) if day), None)
+    if start is None or clean["to"] >= start:
         return "an older year may only add days before the current company's sales begin", 409
     return None
 
@@ -7911,7 +7913,7 @@ def _store_intake(conn, stream, clean, force):
     older_until = _capture_meta_get(conn, stream + "_older_until")
     delete_from = first
     if clean["older"]:
-        refused = _older_year_refusal(conn, pinned, clean)
+        refused = _older_year_refusal(conn, pinned, clean, stream)
         if refused:
             return refused, 0
     elif pinned and pinned != clean["company"]:

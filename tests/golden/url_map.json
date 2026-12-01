@@ -18,6 +18,7 @@
   "/admin/customer_reports/<int:report_id>/resolve|POST|admin_resolve_customer_report",
   "/admin/delete_user/<int:user_id>|POST|admin_delete_user",
   "/admin/get_all_customers|GET|admin_get_all_customers",
+  "/admin/intake/purchases|POST|intake_purchases",
   "/admin/intake/sales|POST|intake_sales",
   "/admin/intake/sync_data|POST|intake_sync_data",
   "/admin/popup/clear|POST|admin_clear_popup",
