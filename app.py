@@ -6632,11 +6632,45 @@ def _stock_sell_again(conn, covered_from):
     return value
 
 
+def _stock_purchases_complete(conn, since, last_sale_day):
+    """True when the purchases reach back to (about) `since` and are as recent as the sales, so past stock can be rebuilt."""
+    first, last = conn.execute("SELECT MIN(day), MAX(day) FROM purchase_lines").fetchone()
+    return bool(first) and _ordinal(first) <= _ordinal(since) + 45 and _ordinal(last) >= _ordinal(last_sale_day) - 21
+
+
+def _stock_out_days(conn, keys):
+    """{item_key: day} the day each design in `keys` (all out of stock now) last ran out, rebuilt from the sales and the
+    purchases (walking back from an empty shelf today). Only while the purchases are complete (see above); a design whose
+    records never show it in stock is left out."""
+    first_day, last_day = conn.execute("SELECT MIN(day), MAX(day) FROM sales_lines").fetchone()
+    if not keys or not first_day or not _stock_purchases_complete(conn, first_day, last_day):
+        return {}
+    found = {}
+    keys = list(keys)
+    for start in range(0, len(keys), 400):
+        chunk = keys[start:start + 400]
+        marks = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT item_key, day, SUM(net) FROM (SELECT item_key, day, -({_SALES_NET}) AS net FROM sales_lines WHERE item_key IN ({marks}) "
+            "UNION ALL SELECT item_key, day, CASE WHEN kind = 'purchase' THEN qty ELSE -qty END FROM purchase_lines "
+            f"WHERE item_key IN ({marks})) GROUP BY item_key, day ORDER BY item_key, day DESC", chunk + chunk)
+        level, current = 0, None
+        for key, day, net in rows:
+            if key != current:
+                level, current = 0, key                  # an empty shelf today
+            if key in found:
+                continue
+            before = level - net                          # the shelf at the start of that day
+            if before > 0 and level <= 0:
+                found[key] = day
+            level = before
+    return found
+
+
 def _stock_bought_since(conn, since, last_sale_day):
     """{item_key: (days, running net bought)} from `since`, when the purchases are complete enough to rebuild past stock:
     they reach back to (about) `since` and are as recent as the sales. Else None."""
-    first, last = conn.execute("SELECT MIN(day), MAX(day) FROM purchase_lines").fetchone()
-    if not first or _ordinal(first) > _ordinal(since) + 45 or _ordinal(last) < _ordinal(last_sale_day) - 21:
+    if not _stock_purchases_complete(conn, since, last_sale_day):
         return None
     found = {}
     for key, day, net in conn.execute("SELECT item_key, day, SUM(CASE WHEN kind = 'purchase' THEN qty ELSE -qty END) FROM purchase_lines "
@@ -6809,13 +6843,20 @@ def _stock_needs_compute(conn, settings):
                 "usual_buy": bought.get(key, (None, None, None))[2],
                 "last_bought": bought.get(key, (None, None, None))[0], "bought_qty": bought.get(key, (None, None, None))[1]}
 
+    wanted_out = [key for key, rec in sales.items() if key not in state and (rec["w"] >= settings["min_sold"] or rec["n90"] >= settings["first_min_sold"])]
+    out_days = _stock_out_days(conn, wanted_out)
+
+    def out_day(key):
+        """The day it ran out: seen by this site, else rebuilt from the records."""
+        return zero_events.get(key, (None, None))[1] or out_days.get(key)
+
     # 0. order first: sells repeatedly (on different days) and has one piece or none. One flat list, best sellers first; already ordered ones last.
     first_rows = []
     for key, rec in sales.items():
         if rec["n90"] >= settings["first_min_sold"] and rec["repeat"] and on_hand(key) <= 1:      # one big bill is not steady selling
             first_rows.append(((key in orders, -rec["n90"], on_hand(key), -_ordinal(rec["last"]), key),
                                (key, rec["name"] or (state[key][0] if key in state else None), rec["n90"], 90, rec["last"],
-                                None if key in state else zero_events.get(key, (None, None))[1], _stock_car_of(key, catalogue))))
+                                None if key in state else out_day(key), _stock_car_of(key, catalogue))))
     first_rows.sort(key=lambda pair: pair[0])
     first_rows = [entry for _sort, entry in first_rows]
 
@@ -6833,7 +6874,7 @@ def _stock_needs_compute(conn, settings):
     for key, name in candidates.items():
         rec = sales.get(key) or {}
         net = rec.get("w", 0)
-        sold_rows.append(((-net, -_ordinal(rec.get("last")), key), (key, name, net, window, rec.get("last"), zero_events.get(key, (None, None))[1], _stock_car_of(key, catalogue))))
+        sold_rows.append(((-net, -_ordinal(rec.get("last")), key), (key, name, net, window, rec.get("last"), out_day(key), _stock_car_of(key, catalogue))))
     sold_rows = _stock_group_light(sold_rows)
 
     # 2. last piece: one left, and it sells
@@ -6867,7 +6908,7 @@ def _stock_needs_compute(conn, settings):
         for key in (entry[1] if entry else []):
             if key not in state and key in sales and sales[key]["n365"] > 0:
                 rec = sales[key]
-                rows.append(((-rec["w"], -_ordinal(rec["last"]), key), make_row(key, rec["name"], rec["w"], window, rec["last"], zero_events.get(key, (None, None))[1])))
+                rows.append(((-rec["w"], -_ordinal(rec["last"]), key), make_row(key, rec["name"], rec["w"], window, rec["last"], out_day(key))))
         rows.sort(key=lambda pair: pair[0])
         return [row for _key, row in rows]
 

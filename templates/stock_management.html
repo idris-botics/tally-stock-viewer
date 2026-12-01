@@ -353,7 +353,7 @@
             el("div", { class: "meta", text: row.car }), el("div", { class: "chips" }, chips), itemActions(row)]);
     }
     function soldRow(row) {
-        var chips = [row.sold_out_since ? chip("sold out since " + when(row.sold_out_since), "bad", "The day this site saw the design reach zero in stock") : chip("sold out", "bad", "Not in stock now"),
+        var chips = [row.sold_out_since ? chip("sold out since " + when(row.sold_out_since), "bad", "The day the design ran out: seen by this site, or worked out from your sales and purchases") : chip("sold out", "bad", "Not in stock now"),
             row.sold > 0 ? chip(soldText(row), "plain", "Units sold minus units returned in this period, from the shop's sales") : chip("went to zero recently", "plain", "No sales are recorded for it yet, but its stock dropped to zero recently"),
             row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, boughtChip(row), againChip(row), lastYearChip(row), orderChip(row.open_order)];
         return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }), el("div", { class: "chips" }, chips), itemActions(row)]);

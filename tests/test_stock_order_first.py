@@ -200,6 +200,41 @@ class SoldAgainWhenInStock(SoldAgain):
     test_a_share_never_falls_as_sales_rise = None
 
 
+class OutSinceFromTheRecords(V2Base):
+    def buy(self, name, qty, days_ago):
+        self.counter += 1
+        self.sql("INSERT INTO purchase_lines VALUES (?, ?, 'purchase', ?, ?, ?)", (f"p{self.counter:07x}", day(days_ago), name.upper(), name, qty))
+
+    def since(self, name, section="sold"):
+        return {r["item_name"]: r["sold_out_since"] for r in self.get(section)["rows"]}[name]
+
+    def test_the_day_it_ran_out_is_worked_out_from_sales_and_purchases(self):
+        a, b, c = (self.item("CARA", n) for n in (1, 2, 3))
+        self.sale("FIRST", 1, 199); self.buy("FIRST", 1, 199)                         # the purchases reach back as far as the sales
+        self.buy(a, 5, 60); self.sale(a, 2, 40); self.sale(a, 3, 12); self.sale(a, 1, 3, kind="return")   # 5 - 2 - 3 = 0: ran out on day 12 (the return line is removed again below)
+        self.buy(b, 2, 100); self.sale(b, 2, 30); self.buy(b, 1, 20); self.sale(b, 1, 6)    # ran out on day 30, again on day 6
+        self.buy(c, 1, 50); self.sale(c, 1, 8)
+        self.sql("DELETE FROM sales_lines WHERE kind = 'return'")
+        self.app_module._stock_mgmt_cache_clear()
+        self.assertEqual((self.since(a), self.since(b), self.since(c)), (day(12), day(6), day(8)))
+
+    def test_what_the_site_saw_itself_wins_and_without_purchases_nothing_is_guessed(self):
+        a = self.item("CARA", 1)
+        self.sale(a, 2, 10)
+        self.assertIsNone(self.since(a))                                               # no purchases at all
+        self.sale("FIRST", 1, 199); self.buy("FIRST", 1, 199); self.buy(a, 2, 30)
+        self.app_module._stock_mgmt_cache_clear()
+        self.assertEqual(self.since(a), day(10))
+        self.event(a, 1, 0, 9)
+        self.assertEqual(self.since(a), day(9))
+
+    def test_a_design_that_was_never_in_stock_in_the_records_has_no_day(self):
+        a = self.item("CARA", 1)
+        self.sale(a, 2, 10); self.sale("FIRST", 1, 199); self.buy("FIRST", 1, 199)
+        self.app_module._stock_mgmt_cache_clear()
+        self.assertIsNone(self.since(a))
+
+
 class SuggestedFromPurchases(V2Base):
     def buy(self, name, qty, days_ago, kind="purchase"):
         self.counter += 1
