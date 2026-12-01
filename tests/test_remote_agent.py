@@ -43,7 +43,7 @@ class Instructions(unittest.TestCase):
                              {"SALES_BACKFILL_EVERY_MINUTES": minutes})
         for bad in ("run calc.exe", "set CLOUD_SYNC_URL=http://evil", "set CLOUD_SYNC_TOKEN=x", "set TALLY_URL=http://x",
                     "set MACHINE_ROLE=full", "set FEEDER_TASK_NAME=x", "set SALES_SYNC=maybe", "set SALES_SYNC=off & calc",
-                    "set TALLY_EXPORT_INTERVAL=1", "restart now", "backfill-now", "set SALES_BACKFILL_EVERY_MINUTES=9",
+                    "set TALLY_EXPORT_INTERVAL=1", "restart now", "backfill-now", "set SALES_BACKFILL_EVERY_MINUTES=0",
                     "set SALES_BACKFILL_EVERY_MINUTES=1441", "set SALES_BACKFILL_EVERY_MINUTES=0"):
             with self.subTest(bad), self.assertRaises(ValueError):
                 remote_agent.parse_instructions(bad)

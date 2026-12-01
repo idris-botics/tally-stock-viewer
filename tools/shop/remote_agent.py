@@ -45,7 +45,9 @@ SETTINGS = {
     "SALES_SYNC": r"on|off|dryrun",
     "SALES_BACKFILL": r"on|off",
     "SALES_BACKFILL_DAYS": r"[1-9]\d{0,2}",
-    "SALES_BACKFILL_EVERY_MINUTES": r"[1-9]\d|[1-9]\d\d|1[0-3]\d\d|14[0-3]\d|1440",     # 10 to 1440
+    "SALES_BACKFILL_EVERY_MINUTES": r"[1-9]\d{0,2}|1[0-3]\d\d|14[0-3]\d|1440",     # 1 to 1440
+    "PURCHASE_SYNC": r"on|off|dryrun",
+    "SALES_OLDER_YEARS": r"on|off",
     "SALES_INCREMENTAL_MINUTES": r"[1-9]\d{0,3}",
     "SALES_NIGHTLY_HOUR": r"\d|1\d|2[0-3]",
     "SALES_SHOP_HOURS": r"|([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d",

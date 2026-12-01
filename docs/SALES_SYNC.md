@@ -7,13 +7,13 @@ The feeder on the shop PC already sends **stock** to the website every few minut
 1. The sync asks Tally for **one whole calendar month at a time** (for example "October 2026"). Tally cannot be trusted with other kinds of date questions, so it is never asked any.
 2. It asks only for sales slips and credit notes. Tally itself decides which slips count, by their base type, so renamed voucher types (SALES-HO, Sales Gst, MEESHO SALES ...) are found correctly. Delivery notes, purchases and stock journals are left out.
 3. **It only asks Tally again when the stock moved.** The feeder already notices when the stock it exports changes. The sync re-reads the current month when the stock has moved since its last read and at least 30 minutes have passed, and in any case at least every 2 hours. On a quiet day or at night Tally is hardly asked at all. If nothing changed in the month, **nothing is sent** to the website (it only sends again once a day, as a safety net).
-4. **History loads newest first, slowly**: last month, then the month before, and so on, down to 365 days back. While the shop is open it loads **one past month an hour**, so a year takes about a day and a half of shop time. Outside shop hours (after 19:30, at night, all day Sunday) it loads one about every 6 minutes. The website always has one unbroken stretch of months that ends with the current month. The PC does not need to be on outside shop hours.
-5. **Once a day** (after 03:00, or when the PC is next on) it re-reads the two months before the current one and sends the ones that changed. This catches slips that were edited or deleted in Tally. It reads one month at a time, at the same pace as the history, and starts after the history has finished.
-6. It reads at most one month per feeder cycle (every 3 minutes), after the stock push, and only when that stock push worked. The first cycle after a start does nothing.
+4. **History loads newest first, quickly**: last month, then the month before, and so on, down to 365 days back, **one past month a cycle** (every 3 minutes), shop open or not, so a year of sales takes under an hour. The website always has one unbroken stretch of months that ends with the current month. Once it is complete everything slows down again (next point).
+5. **Once a day** (after 03:00, or when the PC is next on) it re-reads the two months before the current one and sends the ones that changed. This catches slips that were edited or deleted in Tally. In shop hours these are **an hour apart**.
+6. It reads **at most one month per feeder cycle**, after the stock push, and only when that stock push worked. Purchases use only cycles in which the sales had nothing to read. The first cycle after a start does nothing.
 7. If Tally is closed or slow, or the website says no, it logs one quiet line and backs off. The stock feeder is never affected.
-8. If reading a month takes longer than 15 seconds, it reads less often and warns in the log: the current month's 30 minutes stretch up to 4 hours, and so does the hour between past months in shop hours. It goes back to normal when Tally is fast again. This spaces the pauses out; it cannot shorten a read that is already running.
+8. If reading a month takes longer than 15 seconds, it reads less often and warns in the log: the current month's 30 minutes stretch up to 4 hours, and the gap between past months becomes at least 10 minutes (20 after one slow read), doubling up to 4 hours, **at any time of day**. It goes back to normal when Tally is fast again. This spaces the pauses out; it cannot shorten a read that is already running.
 9. Progress is kept in `data/sales_sync_state.json` (small, written safely). Switching the PC off or restarting the feeder does not lose finished months. Delete that file to load the history again from scratch. A missing or damaged file just starts fresh.
-10. `SALES_SYNC=off` in `.env` switches it off completely.
+10. `SALES_SYNC=off` in `.env` switches it (and the purchases) off completely.
 
 ## What is sent, and what is never sent
 
@@ -32,10 +32,37 @@ Tally hands over the whole slip when it answers (party names and amounts include
 | `SALES_BACKFILL_DAYS` | `365` | how far back history goes (1 to 400) |
 | `SALES_INCREMENTAL_MINUTES` | `30` | how often the current month is re-read |
 | `SALES_NIGHTLY_HOUR` | `3` | hour (0 to 23, shop PC time) after which the daily re-check is due |
-| `SALES_SHOP_HOURS` | `10:00-19:30` | when the shop is open (Monday to Saturday, shop PC time; Sunday counts as closed). In these hours past months are loaded slowly (see below). Leave it empty (`SALES_SHOP_HOURS=`) and the shop never counts as open. The current month is read whenever the stock moved |
-| `SALES_BACKFILL_EVERY_MINUTES` | `60` | minutes between two past months while the shop is open (10 to 1440). `180` is gentler: a year takes about four shop days. `10` loads a year in about two hours |
+| `SALES_SHOP_HOURS` | `10:00-19:30` | when the shop is open (Monday to Saturday, shop PC time; Sunday counts as closed). It slows only the daily re-check (and a history gap you set yourself). Leave it empty (`SALES_SHOP_HOURS=`) and the shop never counts as open. The current month is read whenever the stock moved |
+| `SALES_BACKFILL_EVERY_MINUTES` | `2` | while the history is loading: the least minutes between two past months in shop hours (1 to 1440). With the default, one is read every feeder cycle. `30` or `60` is much gentler |
+| `PURCHASE_SYNC` | `on` | `on`, `off` or `dryrun`: the same for purchases and debit notes (what came in). `SALES_SYNC=off` switches them off too |
+| `SALES_OLDER_YEARS` | `on` | send an older year's history while its company is selected in Tally (below). `off` only pauses the stock while it is selected |
 
 Once remote updates are installed ([REMOTE_UPDATE.md](REMOTE_UPDATE.md)), you can change `SALES_SYNC`, `SALES_BACKFILL` and the other `SALES_*` settings from your laptop, and it restarts the feeder for you. For example `tools\shop_release.py new --set SALES_SYNC=off`.
+
+## Purchases (what came in)
+
+The same steps, paced the same way, for **purchase vouchers and debit notes**, kept separately on the website. They show when a design arrived and how many came, so Slow stock does not call a new arrival slow, and rows can say when a design was last bought. Only the day, `purchase` or `purchase_return`, the item name, a whole quantity, an anonymous key and the company hash are sent: **no supplier, price or amount**.
+
+Checked on the laptop's company for October 2026 against Tally's own Stock Summary: sales slips gave 796 units against 801 outwards (97% of designs exact); purchase vouchers gave 627 against 626 inwards (304 of 305 designs exact). Delivery notes are **not** read: adding them made the match worse, because the sales slip is what moves the stock.
+
+## Older years (one Tally company per year)
+
+The shop starts a new Tally company each year. To send an old year:
+
+1. At a quiet time (the website's stock does **not** update meanwhile), in Tally on the shop PC **select the old year's company** and leave it open.
+2. The feeder notices within a minute. It stops sending stock, and sends that company's sales, then its purchases, one month a minute (a year takes about half an hour). `logs/feeder.log` shows `Older year: sales 2026-03 sent ...` and finally `its history has been sent`.
+3. **Select the current company again.** Stock resumes by itself. Check the website's Sales data box.
+
+How it stays safe:
+
+* No request ever names a company; only the **selected** one is read. (Asking TallyPrime for a company that is not loaded crashes it.)
+* A company counts as older only if its last entry is more than 45 days before the current company's, or its books begin earlier and it also ends earlier. Anything unclear counts as current, so stock keeps flowing as before.
+* Only a company whose name matches the shop's (ignoring years) is sent. Any other older company only pauses the stock.
+* The website takes an older year only for days **before** the current company's first slip, and the current company's empty months can no longer wipe it.
+* If Tally is closed half way, select the old company again later: finished months are remembered.
+
+**Tested:** the pretend-Tally tests and the real feeder with a pretend older company. **Not tested with a real second company** (the laptop has only one): watch the first real run.
+
 
 ## Why whole months, and not smaller pieces
 

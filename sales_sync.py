@@ -14,9 +14,14 @@ Order of work (at most ONE month is read per cycle; the first cycle after startu
                   (heals edited and deleted vouchers)
 Because history is loaded newest-first, the website always holds ONE unbroken stretch of months that ends with the current month.
 
-PACE of the earlier months (b and c): during shop hours at most one every SALES_BACKFILL_EVERY_MINUTES, longer while Tally is slow
-to give them; outside shop hours at least 2 cycles apart. Tally takes nearly as long to answer for one day as for a whole month, so
-the load is spread out in time and a month is never cut into smaller requests.
+PACE of the earlier months. While the history is still loading (b): fast, one month a cycle (SALES_BACKFILL_EVERY_MINUTES, default 2,
+is the least time between two in shop hours). Once it is complete, the daily re-check (c) is slow: in shop hours one month an hour,
+outside them at least 2 cycles apart. Whenever Tally is slow to give an earlier month, the gap grows (10 minutes or more, doubling
+up to 4 hours) at any time of day, until a read is fast again. Tally takes nearly as long to answer for one day as for a whole
+month, so a month is never cut into smaller requests.
+
+PURCHASES (PurchaseSync) go through the same steps with their own state file and website address, and read one month only in a
+cycle where the sales had nothing to do, so Tally is never asked for two months in one cycle.
 
 The website only receives what changed: after reading a month a fingerprint of its lines is compared with the one stored for that
 month, and an unchanged month is not pushed again (except once every 24 hours).
@@ -39,11 +44,14 @@ logger = logging.getLogger("feeder")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "data", "sales_sync_state.json")
+PURCHASE_STATE_PATH = os.path.join(BASE_DIR, "data", "purchase_sync_state.json")
 STATE_VERSION = 2
 
 RECHECK_MONTHS = 2                    # the daily re-check reads this many months before the current one
-MIN_CYCLES_BETWEEN_MONTHS = 2         # between two earlier months outside shop hours
-DEFAULT_BACKFILL_EVERY_MINUTES = 60   # between two earlier months during shop hours
+MIN_CYCLES_BETWEEN_MONTHS = 2         # between two re-checked months outside shop hours (while the history loads: every cycle)
+DEFAULT_BACKFILL_EVERY_MINUTES = 2    # while the history is still loading: the least time between two months in shop hours
+RECHECK_EVERY_MINUTES = 60            # once it is loaded: between two re-checked months in shop hours
+SLOW_GAP_MINUTES = 10                 # the least gap once Tally was slow with an earlier month (then doubling)
 MAX_PAST_GAP_MINUTES = 240            # the slow guard never stretches that beyond 4 hours
 SLOW_READ_SECONDS, FAST_READ_SECONDS = 15.0, 10.0   # a month read slower than this is slow: the incremental interval doubles
 MAX_QUIET_SECONDS = 2 * 3600          # the current month is read at least this often even when the stock did not move
@@ -60,7 +68,7 @@ LOG_AGAIN_SECONDS = 3600
 
 STATE_KEYS = ("version", "backfill_enabled", "backfill_done", "backfill_cursor", "backfill_floor", "months", "last_incremental_utc",
               "last_nightly_day", "last_past_read_utc", "recheck_left", "company", "website_missing_until_utc", "blocked_until_utc",
-              "fail_streak")
+              "fail_streak", "first_line_day")
 _MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 
 
@@ -107,7 +115,7 @@ class SalesSettings:
             incremental_minutes=number("SALES_INCREMENTAL_MINUTES", 30, 1, 1440, too_low_means_default=True),
             nightly_hour=nightly if 0 <= nightly <= 23 else 3,
             shop_hours=hours,
-            backfill_every_minutes=number("SALES_BACKFILL_EVERY_MINUTES", DEFAULT_BACKFILL_EVERY_MINUTES, 10, 1440))
+            backfill_every_minutes=number("SALES_BACKFILL_EVERY_MINUTES", DEFAULT_BACKFILL_EVERY_MINUTES, 1, 1440))
 
 
 def parse_shop_hours(text):
@@ -120,20 +128,31 @@ def parse_shop_hours(text):
     return opens, closes
 
 
-def sales_url(sync_url):
-    """The sales intake address, derived from the stock push address (CLOUD_SYNC_URL), keeping the scheme, host and any prefix
+def purchase_settings():
+    """The sales settings, switched off by PURCHASE_SYNC=off (and, like everything, by SALES_SYNC=off)."""
+    settings = SalesSettings.from_environment()
+    own = os.environ.get("PURCHASE_SYNC", "on").strip().lower()
+    if own == "off":
+        settings.mode = "off"
+    elif own == "dryrun" and settings.mode == "on":
+        settings.mode = "dryrun"
+    return settings
+
+
+def sales_url(sync_url, stream="sales"):
+    """The sales (or purchases) intake address, derived from the stock push address (CLOUD_SYNC_URL), keeping the scheme, host and any prefix
     in front of /admin/intake/."""
     parts = urlsplit(sync_url or "")
     index = parts.path.find("/admin/intake/")
     prefix = parts.path[:index] if index >= 0 else ""
-    return urlunsplit((parts.scheme, parts.netloc, prefix + "/admin/intake/sales", "", ""))
+    return urlunsplit((parts.scheme, parts.netloc, prefix + "/admin/intake/" + stream, "", ""))
 
 
-def make_default_pusher():
+def make_default_pusher(stream="sales"):
     """The real push: requests.post to the sales address with the same token as the stock push. Never sends a force header."""
     import requests
     from config import Config
-    url, token = sales_url(Config.CLOUD_SYNC_URL), Config.CLOUD_SYNC_TOKEN
+    url, token = sales_url(Config.CLOUD_SYNC_URL, stream), Config.CLOUD_SYNC_TOKEN
 
     def push(payload):
         response = requests.post(url, json=payload, headers={"X-Intake-Token": token}, timeout=60)
@@ -218,6 +237,7 @@ def _state_is_valid(data):
         "backfill_cursor": _is_month, "backfill_floor": _is_month, "months": _months_are_valid,
         "last_incremental_utc": lambda v: v is None or _parse_utc(v) is not None,
         "last_nightly_day": lambda v: v is None or _is_date(v),
+        "first_line_day": lambda v: v is None or _is_date(v),
         "last_past_read_utc": lambda v: v is None or _parse_utc(v) is not None,
         "recheck_left": lambda v: isinstance(v, list) and all(_is_month(key) for key in v),
         "company": lambda v: v is None or isinstance(v, str),
@@ -255,10 +275,19 @@ def split_range(lines, day_from, day_to):
     return pieces
 
 
+class _Named(logging.LoggerAdapter):
+    """The feeder's log, with "Sales sync" at the start of a message replaced by the stream's own name."""
+    def process(self, msg, kwargs):
+        return str(msg).replace("Sales sync", self.extra["name"], 1), kwargs
+
+
 class SalesSync:
-    def __init__(self, state_path=STATE_PATH, reader=None, pusher=None, settings=None, clock=None):
-        self.state_path = state_path
-        self.settings = settings or SalesSettings.from_environment()
+    NAME, STREAM, DEFAULT_STATE_PATH = "Sales sync", "sales", STATE_PATH
+
+    def __init__(self, state_path=None, reader=None, pusher=None, settings=None, clock=None):
+        self.log = _Named(logger, {"name": self.NAME})
+        self.state_path = state_path or self.DEFAULT_STATE_PATH
+        self.settings = settings or self.default_settings()
         self.clock = clock or RealClock()
         self._reader = reader
         self._pusher = pusher
@@ -277,13 +306,17 @@ class SalesSync:
     def from_environment(cls):
         return cls()
 
+    @staticmethod
+    def default_settings():
+        return SalesSettings.from_environment()
+
     # ---------------------------------------------------------------- logging
     def _log_limited(self, key, message, *args, level=logging.INFO, seconds=LOG_AGAIN_SECONDS):
         now = self.clock.monotonic()
         last = self._last_logged.get(key)
         if last is None or now - last >= seconds:
             self._last_logged[key] = now
-            logger.log(level, message, *args)
+            self.log.log(level, message, *args)
 
     # ---------------------------------------------------------------- state
     def _fresh_state(self):
@@ -295,7 +328,7 @@ class SalesSync:
                 "backfill_done": not self.settings.backfill_enabled or cursor < floor, "backfill_cursor": month_key(*cursor),
                 "backfill_floor": month_key(*floor), "months": {}, "last_incremental_utc": None, "last_nightly_day": None,
                 "last_past_read_utc": None, "recheck_left": [],
-                "company": None, "website_missing_until_utc": None, "blocked_until_utc": None, "fail_streak": 0}
+                "company": None, "website_missing_until_utc": None, "blocked_until_utc": None, "fail_streak": 0, "first_line_day": None}
 
     def _load_state(self):
         fresh = self._fresh_state()
@@ -307,7 +340,7 @@ class SalesSync:
         except (OSError, ValueError):
             data = None
         if not _state_is_valid(data):                     # unreadable, damaged or another version: start fresh (no migration)
-            logger.info("Sales sync: state file unreadable, starting fresh")
+            self.log.info("Sales sync: state file unreadable, starting fresh")
             return fresh
         was_enabled = data.get("backfill_enabled", True)
         fresh.update({key: data[key] for key in STATE_KEYS if key in data})
@@ -341,7 +374,7 @@ class SalesSync:
         if self.settings.mode == "off":
             if not self._off_logged:
                 self._off_logged = True
-                logger.info("Sales sync: off")
+                self.log.info("Sales sync: off")
             return None
         if self.settings.mode != "dryrun":
             if self._dry_state is not None:              # just switched from a dry run: forget everything it did
@@ -405,20 +438,29 @@ class SalesSync:
         interval = self.interval_minutes() * 60
         return age >= max(MAX_QUIET_SECONDS, interval) or (self._stock_moved and age >= interval)
 
-    def past_gap_minutes(self):
-        """Minutes between two earlier months during shop hours: the configured gap, longer while Tally is slow to give them."""
-        base = self.settings.backfill_every_minutes
-        return max(base, min(MAX_PAST_GAP_MINUTES, base * self._past_factor))
+    def _backfilling(self):
+        return bool(self.settings.backfill_enabled and not self.state["backfill_done"])
+
+    def past_gap_minutes(self, backfilling=None):
+        """Minutes between two earlier months: short while the history is loading, an hour for the daily re-check; once Tally
+        has been slow with one, at least SLOW_GAP_MINUTES and doubling, up to 4 hours."""
+        if backfilling is None:
+            backfilling = self._backfilling()
+        base = self.settings.backfill_every_minutes if backfilling else RECHECK_EVERY_MINUTES
+        if self._past_factor == 1:
+            return base
+        return max(base, min(MAX_PAST_GAP_MINUTES, max(base, SLOW_GAP_MINUTES) * self._past_factor))
 
     def _past_month_allowed(self, now, local):
-        """May an earlier month be read now? During shop hours the gap is measured in time and remembered in the state file, so
-        a restarted feeder does not ask again at once. A time in the future (the PC clock was set back) does not block."""
-        if self._since_month < MIN_CYCLES_BETWEEN_MONTHS:
+        """May an earlier month be read now? The gap is measured in time and remembered in the state file, so a restarted
+        feeder does not ask again at once. A time in the future (the PC clock was set back) does not block."""
+        backfilling = self._backfilling()
+        if self._since_month < (1 if backfilling else MIN_CYCLES_BETWEEN_MONTHS):
             return False
-        if not self._shop_is_open(local):
+        if self._past_factor == 1 and not self._shop_is_open(local):
             return True
         last = _parse_utc(self.state["last_past_read_utc"])
-        return last is None or not 0 <= (now - last).total_seconds() < self.past_gap_minutes() * 60
+        return last is None or not 0 <= (now - last).total_seconds() < self.past_gap_minutes(backfilling) * 60
 
     def _shop_is_open(self, local):
         """True during shop hours (Monday to Saturday). Sunday counts as closed; with an empty setting the shop never counts
@@ -438,13 +480,13 @@ class SalesSync:
     def reader(self):
         if self._reader is None:
             import tally_sales
-            self._reader = tally_sales.default_reader()
+            self._reader = tally_sales.default_reader() if self.STREAM == "sales" else tally_sales.default_reader(self.STREAM)
         return self._reader
 
     @property
     def pusher(self):
         if self._pusher is None:
-            self._pusher = make_default_pusher()
+            self._pusher = make_default_pusher(self.STREAM)
         return self._pusher
 
     def _run(self, label, now, today):
@@ -466,7 +508,7 @@ class SalesSync:
         if self.state["company"] not in (None, chash):
             self.state = self._fresh_state()
             self.state["company"] = chash
-            logger.info("Sales sync: Tally is showing a different company; history will be loaded again")
+            self.log.info("Sales sync: Tally is showing a different company; history will be loaded again")
             self._save_state()
             return None
         self.state["company"] = chash
@@ -502,7 +544,7 @@ class SalesSync:
             self.state["backfill_cursor"] = month_key(*cursor)
             if cursor < parse_month(self.state["backfill_floor"]):
                 self.state["backfill_done"] = True
-                logger.info("Sales sync: backfill complete (%d days)", self.settings.backfill_days)
+                self.log.info("Sales sync: backfill complete (%d days)", self.settings.backfill_days)
         self._save_state()
         return label
 
@@ -536,13 +578,13 @@ class SalesSync:
         digest = fingerprint(lines)
         read_note = "read %.1f s, %.1f MB" % (read_seconds, (stats.get("bytes") or 0) / 1048576.0)     # so a slow Tally shows in the log
         if self.settings.mode == "dryrun":
-            logger.info("Sales sync (dry run): %s %s read %d lines in %.1f s (fingerprint %s), would push them", label, key, len(lines),
+            logger.info(self.NAME + " (dry run): %s %s read %d lines in %.1f s (fingerprint %s), would push them", label, key, len(lines),
                         read_seconds, digest[:8])
             return True
         entry = self.state["months"].get(key)
         pushed_at = _parse_utc(entry["pushed_utc"]) if entry else None
         if entry and entry["fingerprint"] == digest and pushed_at and (now - pushed_at).total_seconds() < REPUSH_AFTER_SECONDS:
-            logger.info("Sales sync: %s %s unchanged, no push (%d lines, %s)", label, key, len(lines), read_note)
+            self.log.info("Sales sync: %s %s unchanged, no push (%d lines, %s)", label, key, len(lines), read_note)
             return True
         for piece_from, piece_to, piece_lines in split_range(lines, first_day, last_day):
             payload = {"company": self.state["company"], "from": piece_from.isoformat(), "to": piece_to.isoformat(), "lines": piece_lines}
@@ -558,7 +600,10 @@ class SalesSync:
                 self._website_said(status, text, now)
                 return False
         self.state["months"][key] = {"fingerprint": digest, "pushed_utc": now.isoformat()}
-        logger.info("Sales sync: %s %s pushed %d lines (%s)", label, key, len(lines), read_note)
+        if lines:            # where this company's data begins: an older year's upload stays before it
+            first = min(line["day"] for line in lines).isoformat()
+            self.state["first_line_day"] = min(first, self.state.get("first_line_day") or first)
+        self.log.info("Sales sync: %s %s pushed %d lines (%s)", label, key, len(lines), read_note)
         return True
 
     # ---------------------------------------------------------------- the slow guard
@@ -624,3 +669,12 @@ class SalesSync:
         else:
             self._log_limited("http", "Sales sync: the website answered HTTP %d", status)
             self._failed()
+
+
+class PurchaseSync(SalesSync):
+    """What came in: purchase vouchers and debit notes, through the same steps as the sales."""
+    NAME, STREAM, DEFAULT_STATE_PATH = "Purchase sync", "purchases", PURCHASE_STATE_PATH
+
+    @staticmethod
+    def default_settings():
+        return purchase_settings()
