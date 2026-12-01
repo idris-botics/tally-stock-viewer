@@ -1,4 +1,4 @@
-rem SHOP_UPDATE.bat  version 2026-11-30.1  -  save inside the feeder folder (the one with feeder.py and .env) and double-click
+rem SHOP_UPDATE.bat  version 2026-12-01.1  -  save inside the feeder folder (the one with feeder.py and .env) and double-click
 @echo off
 set "SYS=%SystemRoot%\System32"
 if /i "%~1"=="--run" goto :main
@@ -18,7 +18,7 @@ cd /d "%FOLDER%"
 set "LOG=%FOLDER%SHOP_UPDATE_log.txt" & set "NAMES=%TEMP%\shop_names_%RANDOM%.txt"
 set "SCHTASKS=%SYS%\schtasks.exe" & if defined SHOP_UPDATE_SCHTASKS set "SCHTASKS=%SHOP_UPDATE_SCHTASKS%"
 set "WAITS=240" & if defined SHOP_UPDATE_WAIT_SECONDS set "WAITS=%SHOP_UPDATE_WAIT_SECONDS%"
-set "WHY=" & set "MOVED=" & set "ENVCH=" & set "STOPPED=" & set "STASHED=" & set "BK=" & set "TASK=" & set "OLDFULL=" & set "NEEDROLE=" & set "MANY=" & set "BAD=" & set "MISSING=" & set "BACKFILL=" & set "STARTNOW="
+set "WHY=" & set "MOVED=" & set "ENVCH=" & set "STOPPED=" & set "STASHED=" & set "BK=" & set "TASK=" & set "OLDFULL=" & set "NEEDROLE=" & set "MANY=" & set "BAD=" & set "MISSING=" & set "BACKFILL="
 > "%LOG%" echo ===== SHOP_UPDATE %DATE% %TIME% in %FOLDER% =====
 call :say "Shop PC feeder update. Details: SHOP_UPDATE_log.txt. Step 1 of 6: checking git and this folder..."
 git --version >nul 2>&1 || (set "WHY=Git is not installed on this PC (the git program was not found)." & goto :fail)
@@ -101,7 +101,6 @@ pause
 exit /b 0
 :fail
 echo. & call :say "FAILED: %WHY%"
-if "%STARTNOW%"=="1" del "data\sales_sync_backfill_now.flag" >nul 2>&1
 if defined MOVED if "%OLDBR%"=="HEAD" (git checkout -q %OLDFULL% >> "%LOG%" 2>&1 || set "BAD=the previous code could not be put back") else (git checkout -q -B %OLDBR% %OLDFULL% >> "%LOG%" 2>&1 || set "BAD=the previous code could not be put back")
 if defined STASHED git -c user.name=shopupdate -c user.email=shopupdate@example.invalid stash pop -q >> "%LOG%" 2>&1
 if defined ENVCH copy /y "%BK%\.env" ".env" >nul 2>&1 || set "BAD=.env could not be restored from the backup"
@@ -137,22 +136,10 @@ if "%BN%"=="1" for /f "usebackq tokens=1,* delims==" %%A in (".env") do if /i "%
 if "%BN%"=="0" call :askbackfill
 if defined BAD exit /b 0
 call :say "Automatic historical sales backfill is set to %BACKFILL%."
-echo.
-%SYS%\choice.exe /C YN /N /M "Start or continue the historical backfill now, even during shop hours? Y=Yes, N=No"
-if errorlevel 2 set "STARTNOW=0"
-if errorlevel 1 if not defined STARTNOW set "STARTNOW=1"
-if not defined STARTNOW (set "BAD=Could not read your manual backfill choice." & exit /b 0)
-if "%STARTNOW%"=="1" (
-  if not exist "data" mkdir "data" >nul 2>&1
-  if not exist "data" (set "BAD=Could not find or create the data folder for the manual sales-history request." & exit /b 0)
-  > "data\sales_sync_backfill_now.flag" echo start
-  if not exist "data\sales_sync_backfill_now.flag" (set "BAD=Could not create the manual sales-history request." & exit /b 0)
-  call :say "Manual historical sales backfill requested. It will proceed at the normal pace, including during shop hours."
-)
 exit /b 0
 :askbackfill
   echo.
-  echo The automatic history backfill sends up to 365 days of sales and returns, gradually, outside shop hours.
+  echo The automatic history backfill sends up to 365 days of sales and returns, slowly: one past month an hour in shop hours, faster outside them.
   %SYS%\choice.exe /C YN /N /M "Enable automatic historical sales backfill? Y=Yes, N=No"
   if errorlevel 2 set "BACKFILL=off"
   if errorlevel 1 if not defined BACKFILL set "BACKFILL=on"

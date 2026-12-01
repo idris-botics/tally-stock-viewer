@@ -45,6 +45,7 @@ SETTINGS = {
     "SALES_SYNC": r"on|off|dryrun",
     "SALES_BACKFILL": r"on|off",
     "SALES_BACKFILL_DAYS": r"[1-9]\d{0,2}",
+    "SALES_BACKFILL_EVERY_MINUTES": r"[1-9]\d|[1-9]\d\d|1[0-3]\d\d|14[0-3]\d|1440",     # 10 to 1440
     "SALES_INCREMENTAL_MINUTES": r"[1-9]\d{0,3}",
     "SALES_NIGHTLY_HOUR": r"\d|1\d|2[0-3]",
     "SALES_SHOP_HOURS": r"|([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d",
@@ -69,17 +70,15 @@ def utc_text():
 
 
 def parse_instructions(message):
-    """{"restart": bool, "backfill_now": bool, "set": {KEY: VALUE}} from a release's signed text. ValueError for any line
+    """{"restart": bool, "set": {KEY: VALUE}} from a release's signed text. ValueError for any line
     that is not a known instruction: a release is applied completely or not at all."""
-    wanted = {"restart": False, "backfill_now": False, "set": {}}
+    wanted = {"restart": False, "set": {}}
     for raw in message.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("note:"):
             continue
         if line == "restart":
             wanted["restart"] = True
-        elif line == "backfill-now":
-            wanted["backfill_now"] = True
         elif line.startswith("set ") and "=" in line:
             key, _, value = line[4:].partition("=")
             key, value = key.strip(), value.strip()
@@ -402,7 +401,7 @@ class Agent:
         old = self.must_git("rev-parse", "HEAD", why="cannot read the current commit")
         branch = self.must_git("rev-parse", "--abbrev-ref", "HEAD", why="cannot read the current branch")
         journal = {"release": number, "old_commit": old, "old_branch": branch, "backup": self.backup(number),
-                   "env_changed": False, "stash": None, "flag_created": False, "requirements_changed": False}
+                   "env_changed": False, "stash": None, "requirements_changed": False}
         self.state["in_progress"] = journal                 # written BEFORE each change, so a power cut can be undone
         self.save_state()
         self.log("release %d: updating %s -> %s" % (number, old[:7], commit[:7]))
@@ -427,13 +426,6 @@ class Agent:
                 journal["env_changed"] = True
                 self.save_state()
                 write_env_settings(env_path, changes)
-            if wanted["backfill_now"]:
-                flag = os.path.join(self.folder, "data", "sales_sync_backfill_now.flag")
-                journal["flag_created"] = not os.path.exists(flag)
-                self.save_state()
-                os.makedirs(os.path.dirname(flag), exist_ok=True)
-                with open(flag, "w") as handle:
-                    handle.write("start\n")
             if not self.start_feeder():
                 raise UpdateError("could not start the feeder task")
             if not self.wait_for_push():
@@ -475,11 +467,6 @@ class Agent:
                 shutil.copy2(os.path.join(journal["backup"], ".env"), os.path.join(self.folder, ".env"))
             except OSError:
                 problems.append(".env could not be restored")
-        if journal["flag_created"]:
-            try:
-                os.remove(os.path.join(self.folder, "data", "sales_sync_backfill_now.flag"))
-            except OSError:
-                pass
         if journal["requirements_changed"] and not self.pip_install():
             problems.append("the old packages could not be reinstalled")
         if not self.start_feeder():

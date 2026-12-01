@@ -54,18 +54,19 @@ All commands run on your laptop, in the project folder. Start each one with `.ve
 | Restart the feeder | `tools\shop_release.py new --restart` |
 | Stop the sales sync (Tally feels slow) | `tools\shop_release.py new --set SALES_SYNC=off` |
 | Turn it on again | `tools\shop_release.py new --set SALES_SYNC=on` |
-| Load the sales history now, even in shop hours | `tools\shop_release.py new --backfill-now` |
+| Load the sales history faster (one past month every 10 minutes in shop hours) | `tools\shop_release.py new --set SALES_BACKFILL_EVERY_MINUTES=10` |
+| Load it more gently (one every 3 hours) | `tools\shop_release.py new --set SALES_BACKFILL_EVERY_MINUTES=180` |
 | Turn automatic history on or off | `tools\shop_release.py new --set SALES_BACKFILL=on` (or `off`) |
 | Go back to older code | `tools\shop_release.py new --commit <hash>` |
 | See what you have sent | `tools\shop_release.py list` |
 
-You can combine them: `new --set SALES_SYNC=on --backfill-now`. Each `--set` takes one setting; repeat it for more.
+You can combine them: `new --restart --set SALES_SYNC=on`. Each `--set` takes one setting; repeat it for more. A setting that is new in some version of the code is only understood after the shop has applied a release with that code: send the code first (`new`), wait for **applied OK**, then send the `--set`.
 
 The tool shows what is about to be sent, asks you to type `y`, then asks for your passphrase.
 
 **Code must be on GitHub's `main` first.** The tool refuses anything else. Pushing to `main` also redeploys the website (about 90 seconds of downtime); sending a shop release does not. Pushing to `main` alone changes nothing at the shop.
 
-**Settings you may change remotely:** `SALES_SYNC`, `SALES_BACKFILL`, `SALES_BACKFILL_DAYS`, `SALES_INCREMENTAL_MINUTES`, `SALES_NIGHTLY_HOUR`, `SALES_SHOP_HOURS`, `TALLY_EXPORT_INTERVAL` (at least 60), `FEEDER_FULL_REFRESH_HOURS` (1 to 24). The token, the website address, Tally's address and `MACHINE_ROLE` cannot be changed remotely.
+**Settings you may change remotely:** `SALES_SYNC`, `SALES_BACKFILL`, `SALES_BACKFILL_DAYS`, `SALES_BACKFILL_EVERY_MINUTES` (10 to 1440), `SALES_INCREMENTAL_MINUTES`, `SALES_NIGHTLY_HOUR`, `SALES_SHOP_HOURS`, `TALLY_EXPORT_INTERVAL` (at least 60), `FEEDER_FULL_REFRESH_HOURS` (1 to 24). The token, the website address, Tally's address and `MACHINE_ROLE` cannot be changed remotely.
 
 ## Did it work?
 

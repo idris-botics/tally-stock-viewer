@@ -162,7 +162,7 @@ class ShopUpdateBat(unittest.TestCase):
         except OSError:
             return ""
 
-    def run_bat(self, s, form, wait="60", cut=0, backfill_answers="NN"):
+    def run_bat(self, s, form, wait="60", cut=0, backfill_answers="N"):
         data = self.bat
         if cut:
             data = b"\n".join(data.rstrip(b"\n").split(b"\n")[:-cut]) + b"\n"
@@ -257,23 +257,24 @@ class ShopUpdateBat(unittest.TestCase):
             with self.subTest(form):
                 self.check_good(form, env_lines=("MACHINE_ROLE=feeder",))
 
-    def test_update_can_enable_automatic_backfill_and_queue_a_manual_backfill(self):
+    def test_the_backfill_choice_is_saved_and_it_is_the_only_question(self):
         s = self.build(env_lines=("MACHINE_ROLE=feeder",))
-        code, out = self.run_bat(s, "crlf", backfill_answers="YY")
+        code, out = self.run_bat(s, "crlf", backfill_answers="Y")
         self.assertEqual(code, 0, out[-1500:])
+        self.assertIn("one past month an hour in shop hours", out)
         self.assertIn("Automatic historical sales backfill is set to on.", out)
-        self.assertIn("Manual historical sales backfill requested.", out)
+        self.assertNotIn("even during shop hours", out)
         env = self.env_bytes(s).decode().splitlines()
         self.assertEqual([l for l in env if l.upper().startswith("SALES_BACKFILL=")], ["SALES_BACKFILL=on"])
-        self.assertTrue(os.path.exists(os.path.join(s["shop"], "data", "sales_sync_backfill_now.flag")))
+        self.assertFalse(os.path.exists(os.path.join(s["shop"], "data", "sales_sync_backfill_now.flag")))
 
-    def test_existing_backfill_choice_is_preserved_and_can_be_started_manually(self):
+    def test_an_existing_backfill_choice_is_kept_and_not_asked_again(self):
         s = self.build(env_lines=("MACHINE_ROLE=feeder", "SALES_BACKFILL=off"))
-        code, out = self.run_bat(s, "lf", backfill_answers="Y")
+        code, out = self.run_bat(s, "lf", backfill_answers="")
         self.assertEqual(code, 0, out[-1500:])
+        self.assertNotIn("Enable automatic historical sales backfill?", out)
         self.assertIn("Automatic historical sales backfill is set to off.", out)
         self.assertEqual(self.env_bytes(s).decode().splitlines().count("SALES_BACKFILL=off"), 1)
-        self.assertTrue(os.path.exists(os.path.join(s["shop"], "data", "sales_sync_backfill_now.flag")))
 
     def test_an_env_file_without_a_final_line_break_still_updates(self):
         for lines in (("MACHINE_ROLE=feeder",), ()):
@@ -283,19 +284,12 @@ class ShopUpdateBat(unittest.TestCase):
                 raw = open(path, "rb").read().rstrip(b"\r\n")
                 open(path, "wb").write(raw)
                 self.start_old_feeder(s)
-                code, out = self.run_bat(s, "crlf", backfill_answers="NN")
+                code, out = self.run_bat(s, "crlf", backfill_answers="N")
                 self.assertEqual(code, 0, out[-1500:])
                 after = self.env_bytes(s).decode().splitlines()
                 for line in raw.decode().splitlines():
                     self.assertIn(line, after, "no existing line may be joined to the new one")
                 self.assertIn("SALES_BACKFILL=off", after)
-
-    def test_a_failed_update_leaves_no_manual_backfill_request_behind(self):
-        s = self.build(sabotage="pip"); self.start_old_feeder(s)
-        code, out = self.run_bat(s, "crlf", backfill_answers="NY")
-        self.assertEqual(code, 1, out[-1500:])
-        self.assertIn("Manual historical sales backfill requested.", out)
-        self.assertFalse(os.path.exists(os.path.join(s["shop"], "data", "sales_sync_backfill_now.flag")))
 
     def test_pip_failure_rolls_back(self):
         for form in self.FORMS:
@@ -363,11 +357,6 @@ class ShopUpdateBat(unittest.TestCase):
         self.assertNotIn("/End", self.calls(s)); self.assertNotIn("/Run", self.calls(s))
         if press_key:
             proc.stdin.write(b"\r\n"); proc.stdin.flush()
-            end = time.time() + 60
-            while time.time() < end and "Start or continue the historical backfill now" not in text():
-                time.sleep(0.2)
-            self.assertIn("Start or continue the historical backfill now", text())
-            proc.stdin.write(b"N\r\n"); proc.stdin.flush()
             end = time.time() + 120
             while time.time() < end and proc.poll() is None and "FAIL" not in text():
                 time.sleep(0.3)

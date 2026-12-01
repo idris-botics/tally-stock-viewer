@@ -26,7 +26,6 @@ import shop_status  # noqa: E402
 
 GIT = shutil.which("git")
 USABLE = sys.platform == "win32" and sys.prefix != sys.base_prefix and bool(GIT)
-FLAG = os.path.join("data", "sales_sync_backfill_now.flag")
 
 
 def make_key(folder, name):
@@ -37,11 +36,15 @@ def make_key(folder, name):
 
 class Instructions(unittest.TestCase):
     def test_only_the_listed_instructions_and_settings_are_understood(self):
-        wanted = remote_agent.parse_instructions("note: hi\n# c\nrestart\nbackfill-now\nset SALES_SYNC=off\nset SALES_SHOP_HOURS=\n")
-        self.assertEqual(wanted, {"restart": True, "backfill_now": True, "set": {"SALES_SYNC": "off", "SALES_SHOP_HOURS": ""}})
+        wanted = remote_agent.parse_instructions("note: hi\n# c\nrestart\nset SALES_SYNC=off\nset SALES_SHOP_HOURS=\n")
+        self.assertEqual(wanted, {"restart": True, "set": {"SALES_SYNC": "off", "SALES_SHOP_HOURS": ""}})
+        for minutes in ("10", "60", "999", "1000", "1439", "1440"):
+            self.assertEqual(remote_agent.parse_instructions("set SALES_BACKFILL_EVERY_MINUTES=" + minutes)["set"],
+                             {"SALES_BACKFILL_EVERY_MINUTES": minutes})
         for bad in ("run calc.exe", "set CLOUD_SYNC_URL=http://evil", "set CLOUD_SYNC_TOKEN=x", "set TALLY_URL=http://x",
                     "set MACHINE_ROLE=full", "set FEEDER_TASK_NAME=x", "set SALES_SYNC=maybe", "set SALES_SYNC=off & calc",
-                    "set TALLY_EXPORT_INTERVAL=1", "restart now"):
+                    "set TALLY_EXPORT_INTERVAL=1", "restart now", "backfill-now", "set SALES_BACKFILL_EVERY_MINUTES=9",
+                    "set SALES_BACKFILL_EVERY_MINUTES=1441", "set SALES_BACKFILL_EVERY_MINUTES=0"):
             with self.subTest(bad), self.assertRaises(ValueError):
                 remote_agent.parse_instructions(bad)
 
@@ -215,12 +218,11 @@ class Applying(Shop):
     def test_a_signed_release_updates_code_and_settings_once_and_the_push_reports_it(self):
         s = self.shop()
         target = self.commit(s, "NEW_FILE.txt", "new\n")
-        self.sign(s, 1, "set SALES_SYNC=off\nbackfill-now\n")
+        self.sign(s, 1, "set SALES_SYNC=off\n")
         agent, status = self.check(s)
         self.assertEqual((status["result"], status["release"]), ("ok", 1), self.read(s, "remote_update", "agent.log"))
         self.assertEqual(self.head(s), target)
         self.assertIn("SALES_SYNC=off", self.env_bytes(s).decode())
-        self.assertTrue(os.path.exists(os.path.join(s["shop"], FLAG)))
         self.assertIn("Signing key OK (release 1 verified)", status["key"])
         # the next push after the status was written carries it to the website
         count = len(s["rig"].push_headers)
@@ -253,14 +255,13 @@ class Applying(Shop):
         with open(os.path.join(s["shop"], "feeder.py"), "a") as handle:
             handle.write("\n# edited on the shop PC\n")
         self.commit(s, sabotage_file, text, mode)
-        self.sign(s, 1, "set SALES_SYNC=off\nbackfill-now\n")
+        self.sign(s, 1, "set SALES_SYNC=off\n")
         agent, status = self.check(s)
         self.assertEqual(status["result"], "failed", self.read(s, "remote_update", "agent.log"))
         self.assertIn(reason, status["note"])
         self.assertIn("the previous version was restored", status["note"])
         self.assertEqual(self.head(s), s["new"])
         self.assertEqual(self.env_bytes(s), env_before)
-        self.assertFalse(os.path.exists(os.path.join(s["shop"], FLAG)))
         self.assertIn("# edited on the shop PC", self.read(s, "feeder.py"))
         self.assertEqual((agent.state["last_release"], agent.state["in_progress"]), (1, None))
         self.assertTrue(self.feeder_pushing(s), "the old feeder runs again")

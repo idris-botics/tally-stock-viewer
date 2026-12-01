@@ -7,12 +7,12 @@ The feeder on the shop PC already sends **stock** to the website every few minut
 1. The sync asks Tally for **one whole calendar month at a time** (for example "October 2026"). Tally cannot be trusted with other kinds of date questions, so it is never asked any.
 2. It asks only for sales slips and credit notes. Tally itself decides which slips count, by their base type, so renamed voucher types (SALES-HO, Sales Gst, MEESHO SALES ...) are found correctly. Delivery notes, purchases and stock journals are left out.
 3. **It only asks Tally again when the stock moved.** The feeder already notices when the stock it exports changes. The sync re-reads the current month when the stock has moved since its last read and at least 30 minutes have passed, and in any case at least every 2 hours. On a quiet day or at night Tally is hardly asked at all. If nothing changed in the month, **nothing is sent** to the website (it only sends again once a day, as a safety net).
-4. **History loads newest first**: last month, then the month before, and so on, one month every few minutes, down to 365 days back. So the website always has one unbroken stretch of months that ends with the current month. Automatic history backfill only runs outside shop hours (see the settings): in the evening after 19:30, at night, and all day Sunday. In `SHOP_UPDATE.bat` you can separately choose to start or continue a one-time backfill immediately, even during shop hours; it still runs at the normal pace.
-5. **Every night** (after 03:00, and never during shop hours) it re-reads the current month and the two before it, and sends the ones that changed. This catches slips that were edited or deleted in Tally.
-6. It does one small step per feeder cycle (every 3 minutes), after the stock push, and only when that stock push worked. The first cycle after a start does nothing.
+4. **History loads newest first, slowly**: last month, then the month before, and so on, down to 365 days back. While the shop is open it loads **one past month an hour**, so a year takes about a day and a half of shop time. Outside shop hours (after 19:30, at night, all day Sunday) it loads one about every 6 minutes. The website always has one unbroken stretch of months that ends with the current month. The PC does not need to be on outside shop hours.
+5. **Once a day** (after 03:00, or when the PC is next on) it re-reads the two months before the current one and sends the ones that changed. This catches slips that were edited or deleted in Tally. It reads one month at a time, at the same pace as the history, and starts after the history has finished.
+6. It reads at most one month per feeder cycle (every 3 minutes), after the stock push, and only when that stock push worked. The first cycle after a start does nothing.
 7. If Tally is closed or slow, or the website says no, it logs one quiet line and backs off. The stock feeder is never affected.
-8. If reading a month takes longer than 15 seconds, it reads less often (the 30 minutes stretch, up to 4 hours) and warns in the log. It goes back to normal when Tally is fast again.
-9. Progress is kept in `data/sales_sync_state.json` (small, written safely). Delete that file to load the history again from scratch. A missing or damaged file just starts fresh.
+8. If reading a month takes longer than 15 seconds, it reads less often and warns in the log: the current month's 30 minutes stretch up to 4 hours, and so does the hour between past months in shop hours. It goes back to normal when Tally is fast again. This spaces the pauses out; it cannot shorten a read that is already running.
+9. Progress is kept in `data/sales_sync_state.json` (small, written safely). Switching the PC off or restarting the feeder does not lose finished months. Delete that file to load the history again from scratch. A missing or damaged file just starts fresh.
 10. `SALES_SYNC=off` in `.env` switches it off completely.
 
 ## What is sent, and what is never sent
@@ -28,13 +28,18 @@ Tally hands over the whole slip when it answers (party names and amounts include
 | Setting | Default | Meaning |
 |---|---|---|
 | `SALES_SYNC` | `on` | `on`, `off` (nothing happens, Tally is never asked) or `dryrun` (reads Tally and logs what it would send, sends nothing, saves nothing) |
-| `SALES_BACKFILL` | `on` | `on` gradually loads the past history outside shop hours; `off` skips the long historical backfill but still syncs the current month and the nightly re-check of the current and previous two months. The shop updater asks for this choice on first use. |
+| `SALES_BACKFILL` | `on` | `on` loads the past history, slowly; `off` skips it but still syncs the current month and the daily re-check of the two months before it. Switching it off and on again starts the history again from last month. The shop updater asks for this choice on first use. |
 | `SALES_BACKFILL_DAYS` | `365` | how far back history goes (1 to 400) |
 | `SALES_INCREMENTAL_MINUTES` | `30` | how often the current month is re-read |
-| `SALES_NIGHTLY_HOUR` | `3` | hour (0 to 23, shop PC time) after which the nightly step runs |
-| `SALES_SHOP_HOURS` | `10:00-19:30` | while the shop is open (Monday to Saturday, shop PC time) the history load and the nightly step wait; Sunday counts as closed. Leave it empty (`SALES_SHOP_HOURS=`) for no limit. The current month is still read during shop hours, but only when the stock moved |
+| `SALES_NIGHTLY_HOUR` | `3` | hour (0 to 23, shop PC time) after which the daily re-check is due |
+| `SALES_SHOP_HOURS` | `10:00-19:30` | when the shop is open (Monday to Saturday, shop PC time; Sunday counts as closed). In these hours past months are loaded slowly (see below). Leave it empty (`SALES_SHOP_HOURS=`) and the shop never counts as open. The current month is read whenever the stock moved |
+| `SALES_BACKFILL_EVERY_MINUTES` | `60` | minutes between two past months while the shop is open (10 to 1440). `180` is gentler: a year takes about four shop days. `10` loads a year in about two hours |
 
 Once remote updates are installed ([REMOTE_UPDATE.md](REMOTE_UPDATE.md)), you can change `SALES_SYNC`, `SALES_BACKFILL` and the other `SALES_*` settings from your laptop, and it restarts the feeder for you. For example `tools\shop_release.py new --set SALES_SYNC=off`.
+
+## Why whole months, and not smaller pieces
+
+Smaller requests do not make Tally much quicker, because most of the time goes before it returns anything. Measured on a copy of the company on a laptop (October 2026, 1 December 2026, middle of three runs): a request that matched nothing took 1.7 s, one day 1.9 s, one week 2.1 s, the whole month (372 slips) 2.3 s. Asking day by day would take about 25 times as long in total for the same month. So the load is spread out in **time** instead. The shop PC may be slower than the laptop: the log shows how long each read took.
 
 ## Check it on your laptop (no settings to edit)
 
@@ -51,7 +56,7 @@ To compare with Tally by hand: run `tools\shop\SALES_PROBE.bat`. It reads the la
 
 The sync reads its `SALES_*` settings **once, when the feeder starts**. After you change a line in the shop's `.env` you must restart the feeder, or nothing changes. To restart it: double-click `SHOP_UPDATE.bat` again (it stops and starts the feeder and checks it pushed), or open Task Scheduler, right-click the feeder task and choose End, then right-click it again and choose Run.
 
-1. Update the shop PC with `SHOP_UPDATE.bat`. On first use, choose whether automatic historical backfill is enabled. On every updater run, you can separately choose “Yes” to start or continue a backfill now, even during shop hours, or “No” to leave it to the after-hours schedule. This one-time manual choice works even if automatic backfill was declined. With no `SALES_SYNC` line in `.env` the sync is **on**, so do step 2 before this update if you want to watch it first.
+1. Update the shop PC with `SHOP_UPDATE.bat`. On first use, choose whether the past history should be loaded. With no `SALES_SYNC` line in `.env` the sync is **on**, so do step 2 before this update if you want to watch it first.
 2. Open the shop's `.env` (in the feeder folder, the one with `feeder.py`), add the line `SALES_SYNC=dryrun`, save it, and restart the feeder as described above. Look at `logs/feeder.log` for one day. You should see lines like `Sales sync (dry run): incremental 2026-11 read 146 lines ... would push them`. Nothing is sent in this mode. **A dry run changes nothing:** it saves no progress, so you can leave it on for as long as you like, and switching to `on` afterwards starts from the very beginning.
 3. When the log looks right, change that line to `SALES_SYNC=on` (or delete the line), save, and restart the feeder. After a few minutes the Sales data box on the Stock Management page starts to fill, newest month first.
 4. If Tally ever feels slow while the history loads, change the line to `SALES_SYNC=off`, save, and restart the feeder. The stock feeder is not affected either way.

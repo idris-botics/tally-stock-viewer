@@ -6,12 +6,17 @@ What is pushed, and nothing else: an anonymous voucher key, the day, "sale" or "
 a hash of the company name. A push covers a whole calendar month (first to last day, also for the current month) and REPLACES the
 website's lines for those days, so repeating a push changes nothing.
 
-Order of work (at most ONE step per cycle; the first cycle after startup does nothing):
+Order of work (at most ONE month is read per cycle; the first cycle after startup does nothing):
   a. INCREMENTAL  the current month, every SALES_INCREMENTAL_MINUTES (a fresh state counts as due: the first step ever)
-  b. BACKFILL     one earlier month per step, NEWEST FIRST (last month, the month before, ...), at least 2 cycles after the previous
-                  one, down to the month that contains (today - SALES_BACKFILL_DAYS)
-  c. NIGHTLY      the current month and the 2 before it, once a day after SALES_NIGHTLY_HOUR (heals edited and deleted vouchers)
+  b. BACKFILL     one earlier month per step, NEWEST FIRST (last month, the month before, ...), down to the month that contains
+                  (today - SALES_BACKFILL_DAYS)
+  c. NIGHTLY      the daily re-check: the 2 months before the current one, one per step, once a day after SALES_NIGHTLY_HOUR
+                  (heals edited and deleted vouchers)
 Because history is loaded newest-first, the website always holds ONE unbroken stretch of months that ends with the current month.
+
+PACE of the earlier months (b and c): during shop hours at most one every SALES_BACKFILL_EVERY_MINUTES, longer while Tally is slow
+to give them; outside shop hours at least 2 cycles apart. Tally takes nearly as long to answer for one day as for a whole month, so
+the load is spread out in time and a month is never cut into smaller requests.
 
 The website only receives what changed: after reading a month a fingerprint of its lines is compared with the one stored for that
 month, and an unchanged month is not pushed again (except once every 24 hours).
@@ -34,14 +39,15 @@ logger = logging.getLogger("feeder")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "data", "sales_sync_state.json")
-MANUAL_BACKFILL_FLAG = os.path.join(BASE_DIR, "data", "sales_sync_backfill_now.flag")
 STATE_VERSION = 2
 
-NIGHTLY_MONTHS = 3                    # nightly re-reads the current month and the 2 before it
-MIN_CYCLES_BETWEEN_MONTHS = 2
+RECHECK_MONTHS = 2                    # the daily re-check reads this many months before the current one
+MIN_CYCLES_BETWEEN_MONTHS = 2         # between two earlier months outside shop hours
+DEFAULT_BACKFILL_EVERY_MINUTES = 60   # between two earlier months during shop hours
+MAX_PAST_GAP_MINUTES = 240            # the slow guard never stretches that beyond 4 hours
 SLOW_READ_SECONDS, FAST_READ_SECONDS = 15.0, 10.0   # a month read slower than this is slow: the incremental interval doubles
 MAX_QUIET_SECONDS = 2 * 3600          # the current month is read at least this often even when the stock did not move
-DEFAULT_SHOP_HOURS = "10:00-19:30"    # Monday to Saturday; history and the nightly re-check wait for the end of the shop day
+DEFAULT_SHOP_HOURS = "10:00-19:30"    # Monday to Saturday; earlier months are read slowly inside these hours
 MAX_INTERVAL_MINUTES = 240            # the slow guard never stretches the incremental beyond 4 hours
 MAX_INTERVAL_FACTOR = 64
 REPUSH_AFTER_SECONDS = 24 * 3600      # an unchanged month is still pushed once in 24 hours
@@ -52,8 +58,9 @@ PAUSE_409_SECONDS = 24 * 3600
 MAX_BACKOFF_CYCLES = 60
 LOG_AGAIN_SECONDS = 3600
 
-STATE_KEYS = ("version", "backfill_enabled", "manual_backfill", "backfill_done", "backfill_cursor", "backfill_floor", "months", "last_incremental_utc", "last_nightly_day",
-              "company", "website_missing_until_utc", "blocked_until_utc", "fail_streak")
+STATE_KEYS = ("version", "backfill_enabled", "backfill_done", "backfill_cursor", "backfill_floor", "months", "last_incremental_utc",
+              "last_nightly_day", "last_past_read_utc", "recheck_left", "company", "website_missing_until_utc", "blocked_until_utc",
+              "fail_streak")
 _MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 
 
@@ -64,7 +71,8 @@ class SalesSettings:
     backfill_days: int = 365
     incremental_minutes: int = 30
     nightly_hour: int = 3
-    shop_hours: str = DEFAULT_SHOP_HOURS    # "" = no limit
+    shop_hours: str = DEFAULT_SHOP_HOURS    # "" = the shop never counts as open
+    backfill_every_minutes: int = DEFAULT_BACKFILL_EVERY_MINUTES
 
     @classmethod
     def from_environment(cls):
@@ -98,7 +106,8 @@ class SalesSettings:
             backfill_days=number("SALES_BACKFILL_DAYS", 365, 1, 400),
             incremental_minutes=number("SALES_INCREMENTAL_MINUTES", 30, 1, 1440, too_low_means_default=True),
             nightly_hour=nightly if 0 <= nightly <= 23 else 3,
-            shop_hours=hours)
+            shop_hours=hours,
+            backfill_every_minutes=number("SALES_BACKFILL_EVERY_MINUTES", DEFAULT_BACKFILL_EVERY_MINUTES, 10, 1440))
 
 
 def parse_shop_hours(text):
@@ -205,11 +214,12 @@ def _state_is_valid(data):
         return False
     checks = {
         "backfill_enabled": lambda v: isinstance(v, bool),
-        "manual_backfill": lambda v: isinstance(v, bool),
         "backfill_done": lambda v: isinstance(v, bool),
         "backfill_cursor": _is_month, "backfill_floor": _is_month, "months": _months_are_valid,
         "last_incremental_utc": lambda v: v is None or _parse_utc(v) is not None,
         "last_nightly_day": lambda v: v is None or _is_date(v),
+        "last_past_read_utc": lambda v: v is None or _parse_utc(v) is not None,
+        "recheck_left": lambda v: isinstance(v, list) and all(_is_month(key) for key in v),
         "company": lambda v: v is None or isinstance(v, str),
         "website_missing_until_utc": lambda v: v is None or _parse_utc(v) is not None,
         "blocked_until_utc": lambda v: v is None or _parse_utc(v) is not None,
@@ -256,10 +266,10 @@ class SalesSync:
         self._skip_cycles = 0
         self._since_month = MIN_CYCLES_BETWEEN_MONTHS
         self._interval_factor = 1
+        self._past_factor = 1                           # the same guard for the gap between earlier months
         self._stock_moved = True                        # the very first current-month read happens at once
         self._last_logged = {}
         self._off_logged = False
-        self._manual_flag_mtime = None
         self.state = self._load_state()                 # the REAL state: only a real ("on") step ever changes or saves it
         self._dry_state = None                          # a dry run walks this throw-away copy instead
 
@@ -281,9 +291,10 @@ class SalesSync:
         floor_day = today - timedelta(days=self.settings.backfill_days)
         floor = (floor_day.year, floor_day.month)
         cursor = previous_month(today.year, today.month)
-        return {"version": STATE_VERSION, "backfill_enabled": self.settings.backfill_enabled, "manual_backfill": False,
+        return {"version": STATE_VERSION, "backfill_enabled": self.settings.backfill_enabled,
                 "backfill_done": not self.settings.backfill_enabled or cursor < floor, "backfill_cursor": month_key(*cursor),
                 "backfill_floor": month_key(*floor), "months": {}, "last_incremental_utc": None, "last_nightly_day": None,
+                "last_past_read_utc": None, "recheck_left": [],
                 "company": None, "website_missing_until_utc": None, "blocked_until_utc": None, "fail_streak": 0}
 
     def _load_state(self):
@@ -306,10 +317,7 @@ class SalesSync:
                 fresh[key] = fresh_state[key]
         elif not self.settings.backfill_enabled:
             fresh["backfill_enabled"] = False
-            if not fresh["manual_backfill"]:
-                fresh["backfill_done"] = True
-        if fresh["manual_backfill"]:
-            fresh["backfill_done"] = False
+            fresh["backfill_done"] = True
         return fresh
 
     def _save_state(self):
@@ -336,10 +344,10 @@ class SalesSync:
                 logger.info("Sales sync: off")
             return None
         if self.settings.mode != "dryrun":
-            self._activate_manual_backfill()
             if self._dry_state is not None:              # just switched from a dry run: forget everything it did
                 self._dry_state = None
-                self._skip_cycles, self._since_month, self._interval_factor, self._stock_moved = 0, MIN_CYCLES_BETWEEN_MONTHS, 1, True
+                self._skip_cycles, self._since_month, self._stock_moved = 0, MIN_CYCLES_BETWEEN_MONTHS, True
+                self._interval_factor = self._past_factor = 1
             return self._step(stock_ok, stock_changed)
         real = self.state
         self.state = self._dry_state if self._dry_state is not None else copy.deepcopy(real)
@@ -364,33 +372,15 @@ class SalesSync:
         local = self.clock.local_now()
         if self._incremental_due(now):
             label = "incremental"
-        elif ((self.settings.backfill_enabled or self.state["manual_backfill"])
-              and not self.state["backfill_done"]
-              and self._since_month >= MIN_CYCLES_BETWEEN_MONTHS
-              and (self.state["manual_backfill"] or not self._shop_is_open(local))):
+        elif not self._past_month_allowed(now, local):
+            return None
+        elif self.settings.backfill_enabled and not self.state["backfill_done"]:
             label = "backfill"
-        elif self._nightly_due(local) and not self._shop_is_open(local):
+        elif self._nightly_due(local):
             label = "nightly"
         else:
             return None
         return self._run(label, now, local.date())
-
-    def _activate_manual_backfill(self):
-        try:
-            mtime = os.stat(MANUAL_BACKFILL_FLAG).st_mtime_ns
-        except OSError:
-            return
-        self._manual_flag_mtime = mtime
-        if self.state["manual_backfill"]:
-            return
-        if self.state["backfill_done"]:
-            fresh = self._fresh_state()
-            for key in ("backfill_cursor", "backfill_floor"):
-                self.state[key] = fresh[key]
-        self.state["manual_backfill"] = True
-        self.state["backfill_done"] = False
-        logger.info("Sales sync: manual history backfill requested; it may run during shop hours")
-        self._save_state()
 
     def _paused(self, now):
         for key in ("website_missing_until_utc", "blocked_until_utc"):
@@ -415,9 +405,24 @@ class SalesSync:
         interval = self.interval_minutes() * 60
         return age >= max(MAX_QUIET_SECONDS, interval) or (self._stock_moved and age >= interval)
 
+    def past_gap_minutes(self):
+        """Minutes between two earlier months during shop hours: the configured gap, longer while Tally is slow to give them."""
+        base = self.settings.backfill_every_minutes
+        return max(base, min(MAX_PAST_GAP_MINUTES, base * self._past_factor))
+
+    def _past_month_allowed(self, now, local):
+        """May an earlier month be read now? During shop hours the gap is measured in time and remembered in the state file, so
+        a restarted feeder does not ask again at once. A time in the future (the PC clock was set back) does not block."""
+        if self._since_month < MIN_CYCLES_BETWEEN_MONTHS:
+            return False
+        if not self._shop_is_open(local):
+            return True
+        last = _parse_utc(self.state["last_past_read_utc"])
+        return last is None or not 0 <= (now - last).total_seconds() < self.past_gap_minutes() * 60
+
     def _shop_is_open(self, local):
-        """True during shop hours (Monday to Saturday): backfill and the nightly step wait. Sunday counts as closed; an empty
-        setting means no limit."""
+        """True during shop hours (Monday to Saturday). Sunday counts as closed; with an empty setting the shop never counts
+        as open."""
         try:
             window = parse_shop_hours(self.settings.shop_hours)
         except ValueError:
@@ -444,7 +449,7 @@ class SalesSync:
 
     def _run(self, label, now, today):
         import tally_sales
-        if label == "backfill":
+        if label != "incremental":
             self._since_month = 0
         # 1. which company is Tally showing?
         try:
@@ -465,57 +470,41 @@ class SalesSync:
             self._save_state()
             return None
         self.state["company"] = chash
-        # 2. which months does this step cover?
+        # 2. which month does this step read?
         if label == "incremental":
-            months = [(today.year, today.month)]
+            year, month = today.year, today.month
         elif label == "nightly":
-            months = [(today.year, today.month)]
-            while len(months) < NIGHTLY_MONTHS:
-                months.append(previous_month(*months[-1]))
+            if not self.state["recheck_left"]:
+                earlier = [previous_month(today.year, today.month)]
+                while len(earlier) < RECHECK_MONTHS:
+                    earlier.append(previous_month(*earlier[-1]))
+                self.state["recheck_left"] = [month_key(*entry) for entry in earlier]
+            year, month = parse_month(self.state["recheck_left"][0])
         else:
-            months = [parse_month(self.state["backfill_cursor"])]
-        # 3. read, compare and push each month; one failure ends the step
-        for year, month in months:
-            if not self._sync_month(label, year, month, now):
-                return label
+            year, month = parse_month(self.state["backfill_cursor"])
+        if label != "incremental":
+            self.state["last_past_read_utc"] = now.isoformat()       # counts even when the step fails: Tally was still asked
+        # 3. read, compare and push the month
+        if not self._sync_month(label, year, month, now):
+            return label
         # 4. success: move the state forward
         self.state["fail_streak"] = 0
         self._skip_cycles = 0
-        if label in ("incremental", "nightly"):
-            self._stock_moved = False                     # the current month has just been read
         if label == "incremental":
+            self._stock_moved = False                     # the current month has just been read
             self.state["last_incremental_utc"] = now.isoformat()
         elif label == "nightly":
-            self.state["last_nightly_day"] = today.isoformat()
+            self.state["recheck_left"] = self.state["recheck_left"][1:]
+            if not self.state["recheck_left"]:
+                self.state["last_nightly_day"] = today.isoformat()
         else:
             cursor = previous_month(*parse_month(self.state["backfill_cursor"]))
             self.state["backfill_cursor"] = month_key(*cursor)
             if cursor < parse_month(self.state["backfill_floor"]):
                 self.state["backfill_done"] = True
-                if self.state["manual_backfill"]:
-                    self.state["manual_backfill"] = False
-                    self._clear_manual_backfill_flag()
                 logger.info("Sales sync: backfill complete (%d days)", self.settings.backfill_days)
         self._save_state()
         return label
-
-    def _clear_manual_backfill_flag(self):
-        try:
-            current = os.stat(MANUAL_BACKFILL_FLAG).st_mtime_ns
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            self._log_limited("manual_flag", "Sales sync: could not check the manual backfill request (%s)", type(exc).__name__,
-                              level=logging.WARNING)
-            return
-        if self._manual_flag_mtime is not None and current != self._manual_flag_mtime:
-            return
-        try:
-            os.remove(MANUAL_BACKFILL_FLAG)
-            logger.info("Sales sync: manual backfill request cleared")
-        except OSError as exc:
-            self._log_limited("manual_flag", "Sales sync: could not clear the manual backfill request (%s)", type(exc).__name__,
-                              level=logging.WARNING)
 
     def _sync_month(self, label, year, month, now):
         """Reads one calendar month from Tally and pushes it unless it is unchanged. True when the month is dealt with, False when it
@@ -528,6 +517,8 @@ class SalesSync:
             lines, stats = self.reader.fetch_month(year, month)
         except tally_sales.TallyTimeout:
             self._log_limited("slow", "Sales sync: Tally was too slow to read %s; will try again", key)
+            if label != "incremental":
+                self._note_past_read_time(self.clock.monotonic() - started, timed_out=True)
             self._failed()
             return False
         except tally_sales.TallyUnreachable:
@@ -540,6 +531,8 @@ class SalesSync:
             return False
         read_seconds = self.clock.monotonic() - started
         self._note_read_time(read_seconds)
+        if label != "incremental":
+            self._note_past_read_time(read_seconds)
         digest = fingerprint(lines)
         read_note = "read %.1f s, %.1f MB" % (read_seconds, (stats.get("bytes") or 0) / 1048576.0)     # so a slow Tally shows in the log
         if self.settings.mode == "dryrun":
@@ -576,6 +569,15 @@ class SalesSync:
                               seconds, self.interval_minutes(), level=logging.WARNING)
         elif seconds < FAST_READ_SECONDS:
             self._interval_factor = 1
+
+    def _note_past_read_time(self, seconds, timed_out=False):
+        """Judged on earlier months only: a small current month read in between must not undo the longer gap."""
+        if timed_out or seconds > SLOW_READ_SECONDS:
+            self._past_factor = min(self._past_factor * 2, MAX_INTERVAL_FACTOR)
+            self._log_limited("slow_past", "Sales sync: Tally was slow with an earlier month; during shop hours the next one waits "
+                              "%d minutes", self.past_gap_minutes(), level=logging.WARNING)
+        elif seconds < FAST_READ_SECONDS:
+            self._past_factor = 1
 
     # ---------------------------------------------------------------- failures
     def _forget(self, key):

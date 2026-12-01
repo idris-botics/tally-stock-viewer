@@ -7,7 +7,7 @@ At the end of this visit you should be able to update the shop from home. You do
 - [ ] You made your signing key and **wrote down the fingerprint** ([REMOTE_UPDATE.md](REMOTE_UPDATE.md), "On your laptop").
 - [ ] The new code and `tools/shop/shop_owner.pub` are on GitHub's `main`, and the website deploy shows **Live**.
 - [ ] You sent **release 1** (`tools\shop_release.py new`).
-- [ ] This link shows `version 2026-11-30` in its first line (GitHub can take a few minutes to show a change):
+- [ ] This link shows `version 2026-12-01` in its first line (GitHub can take a few minutes to show a change):
       `https://raw.githubusercontent.com/idris-botics/tally-stock-viewer/main/tools/shop/SHOP_UPDATE.bat`
 - [ ] **Take your laptop**, so you can test a remote update while you are still at the shop.
 - [ ] You know the Windows administrator password of the shop PC (needed for part B).
@@ -15,16 +15,15 @@ At the end of this visit you should be able to update the shop from home. You do
 ## Part A: update the feeder
 
 1. **Copy the updater text.** On the shop PC open the link above in the browser. Click on the page, press **Ctrl+A** (select all), then **Ctrl+C** (copy). Do not "download" or "save page as".
-2. **Paste it into Notepad.** Open **Notepad**, press **Ctrl+V**. The first line should start with `rem SHOP_UPDATE.bat  version 2026-11-30`. Press **Ctrl+End**: the very last line must be `rem END-OF-SHOP-UPDATE`.
+2. **Paste it into Notepad.** Open **Notepad**, press **Ctrl+V**. The first line should start with `rem SHOP_UPDATE.bat  version 2026-12-01`. Press **Ctrl+End**: the very last line must be `rem END-OF-SHOP-UPDATE`.
 3. **Save it in the feeder folder.** File, **Save As**. Open the folder that contains `feeder.py` and `.env` (probably `C:\tally_stock`). Set **Save as type** to **All files**, **File name** to `SHOP_UPDATE.bat` (exactly), and click Save. If Notepad shows an **Encoding** box, choose **UTF-8** or **ANSI**.
 4. **Open Tally with the company loaded**, then double-click `SHOP_UPDATE.bat`. If Tally is closed the window says so and waits; open Tally and then press a key. **Do not close the window and do not click inside it.** It takes 2 to 6 minutes and shows 6 steps.
    If it says **"The file looks cut off. Copy it again and paste the whole thing."**, go back to step 1 (nothing was changed).
-5. **Answer the two questions** (press `Y` or `N`):
+5. **Answer the question**, if it is asked (press `Y` or `N`):
 
    | Question | When | What to answer |
    |---|---|---|
-   | **Enable automatic historical sales backfill?** | only if never answered before | `Y`: loads up to 365 days of past sales, a month at a time, outside shop hours. The PC and Tally must be on in the evening or on Sunday. |
-   | **Start or continue the historical backfill now, even during shop hours?** | every run | `N` if the shop is busy. You can start it later from home. |
+   | **Enable automatic historical sales backfill?** | only if never answered before | `Y`: loads up to 365 days of past sales slowly, one past month an hour while the shop is open (faster outside shop hours). |
 
 6. **Read the result and press a key.** Green **PASS**: go on to part B. Red **FAIL**: see "If it says FAIL" below, and stop.
 
@@ -82,7 +81,7 @@ If it says `FAIL:`, photograph the window. The feeder keeps running as before; o
 ## Notes
 
 * The updater never prints `.env` (it contains the secret token). It adds the line `MACHINE_ROLE=feeder` to `.env` if it is missing; that line keeps the web app from ever running on this PC.
-* The automatic history choice is saved as `SALES_BACKFILL=on` or `SALES_BACKFILL=off` in `.env`. You can change it later from home (`--set SALES_BACKFILL=on`). Choosing "start now" makes a one-time request and does not change the automatic setting.
+* The history choice is saved as `SALES_BACKFILL=on` or `SALES_BACKFILL=off` in `.env`. You can change it later from home (`--set SALES_BACKFILL=on`), and the pace with `--set SALES_BACKFILL_EVERY_MINUTES=...`.
 * The website stays up while the shop PC updates. Only stock pushes pause for a few minutes.
 * After the update, **`refresh_feeder_now.bat`** is in the feeder folder: double-click it any time to make the feeder re-read the car list and items from Tally right away (new items also appear by themselves within about 3 to 10 minutes).
 * The feeder log lines look like `Full refresh starting: reason=startup` and `Full refresh from Tally completed: reason=..., Tally export 30.0s ...` in `logs\feeder.log`.

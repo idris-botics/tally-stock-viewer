@@ -4,7 +4,6 @@
     python tools/shop_release.py new                      shop moves to GitHub's main
     python tools/shop_release.py new --restart            ... and restarts even if the code did not change
     python tools/shop_release.py new --set SALES_SYNC=off change a setting
-    python tools/shop_release.py new --backfill-now       start the sales history now
     python tools/shop_release.py new --commit <hash>      move to an older commit (to undo a bad update)
     python tools/shop_release.py list                     releases already sent
 
@@ -105,7 +104,6 @@ def new(args):
     number = max(releases, default=0) + 1
     lines = ["note: shop release %d" % number]
     lines += ["restart"] if args.restart else []
-    lines += ["backfill-now"] if args.backfill_now else []
     lines += ["set " + item for item in args.set]
     message = "\n".join(lines) + "\n"
     try:
@@ -153,7 +151,6 @@ def main(argv=None):
     send = commands.add_parser("new")
     send.add_argument("--commit")
     send.add_argument("--restart", action="store_true")
-    send.add_argument("--backfill-now", action="store_true")
     send.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     send.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     args = parser.parse_args(argv)

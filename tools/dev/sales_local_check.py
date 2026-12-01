@@ -5,7 +5,7 @@ What it does, in plain words:
     127.0.0.1 with a temporary database and the test token "test-token-local", and waits until it answers;
   * runs the real SalesSync (the same code the feeder uses) against the real Tally, with a fake clock fixed to --today that moves 3
     minutes per cycle without waiting: first an incremental step, then every backfill month down to --days days before --today,
-    then one nightly step, then one more incremental step (which must say "unchanged, no push");
+    then the daily re-check (one earlier month per step), then one more incremental step (which must say "unchanged, no push");
   * reads back what the throw-away website stored and prints a table per month, compared with what Tally gave and (with
     --expect clone) with the numbers of the owner's laptop clone of the company;
   * deletes the temporary folder at the end, also after an error.
@@ -70,7 +70,7 @@ class FakeClock:
 
     def __init__(self, today):
         self.t = 0.0
-        # 00:30 in India on that day: before the nightly hour, so the nightly step comes after the history is loaded
+        # 00:30 in India on that day: the shop is closed, so the history loads at the quick pace, before the daily re-check is due
         self.utc = datetime(today.year, today.month, today.day, 0, 30, tzinfo=timezone.utc) - timedelta(hours=5, minutes=30)
 
     def monotonic(self):
