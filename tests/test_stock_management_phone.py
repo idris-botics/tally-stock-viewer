@@ -110,6 +110,12 @@ class PhoneUi(unittest.TestCase):
         page.wait_for_timeout(300)
         return page
 
+    def show_sold_out(self, page):
+        """The tab opens on Order first; the car-by-car list is one tap away."""
+        page.locator(".tile", has_text="Sold out").click()
+        page.wait_for_selector("#panel details.bin")
+        page.wait_for_timeout(300)
+
     def shot(self, page, name):
         folder = os.environ.get("STOCK_SHOTS_DIR")
         if folder:
@@ -145,6 +151,13 @@ class PhoneUi(unittest.TestCase):
                 self.shot(page, f"{size}-{tab}")
                 found = self.problems(page)
                 self.assertEqual(found, [], f"{size} / {tab}: {found}")
+                if tab == "needs":                          # the tab opens on Order first: check the car-by-car list as well
+                    self.show_sold_out(page)
+                    for summary in page.locator("#panel details.bin > summary").all():
+                        summary.click()
+                    self.shot(page, f"{size}-{tab}-sold-out")
+                    found = self.problems(page)
+                    self.assertEqual(found, [], f"{size} / {tab} / sold out: {found}")
 
     def test_dark_mode_phone_shots(self):
         for tab in ("needs", "order"):
@@ -171,6 +184,7 @@ class PhoneUi(unittest.TestCase):
 
     def test_stepper_add_and_remove_work_by_tapping(self):
         page = self.open("phone-390", "needs")
+        self.show_sold_out(page)
         page.locator("#panel details.bin > summary").first.click()                  # cars start closed
         first = page.locator("#panel .item", has=page.locator("button:has-text('Add to order list')")).first
         item = page.locator("#panel .item", has_text=first.locator(".name").inner_text()).first     # pinned by name: its button text changes
@@ -186,6 +200,7 @@ class PhoneUi(unittest.TestCase):
 
     def test_cars_are_grouped_and_every_control_has_hover_text(self):
         page = self.open("phone-390", "needs")
+        self.show_sold_out(page)
         self.assertGreaterEqual(page.locator("#panel details.bin").count(), 2)           # items sit under their car
         self.assertIn("ALTO", page.locator("#panel details.bin summary b").first.inner_text() + page.locator("#panel").inner_text())
         missing = page.evaluate("""() => Array.from(document.querySelectorAll('#panel button, #tabs button, #refreshBtn, #panel input, #panel select, .jump'))
@@ -200,6 +215,7 @@ class PhoneUi(unittest.TestCase):
     def test_a_search_jumps_to_the_list_that_has_the_matches(self):
         """A design that is only a Last piece must not leave you looking at an empty Sold out list."""
         page = self.open("phone-390", "needs")
+        self.show_sold_out(page)
         self.assertIn("Sold out", page.locator(".tile[aria-pressed=true]").inner_text())
         page.fill("input[aria-label=Search]", "ALTO K10 (2014-2019) LONG NAME FOR WRAPPING 1D MAT PREMIUM SEAT COVER BLACK/RED 1")
         page.press("input[aria-label=Search]", "Enter")
@@ -214,6 +230,7 @@ class PhoneUi(unittest.TestCase):
 
     def test_the_search_has_a_clear_button_and_the_old_extras_are_gone(self):
         page = self.open("phone-390", "needs")
+        self.show_sold_out(page)
         text = page.locator("#panel").inner_text()
         for gone in ("Open all", "Close all", "Whole catalogue"):
             self.assertNotIn(gone, text)
@@ -228,8 +245,102 @@ class PhoneUi(unittest.TestCase):
         box = page.locator(".search .field input").bounding_box()
         self.assertGreaterEqual(box["height"], 44)
 
+    def test_the_tab_opens_on_order_first_as_one_flat_list(self):
+        with self.db.get_connection() as conn:      # a second day of sales for every design: "Order first" needs repeat selling
+            conn.execute("INSERT INTO sales_lines SELECT 'f' || voucher_key, date(day, '-1 day'), kind, item_key, item_name, 1 FROM sales_lines")
+        self.app_module._stock_mgmt_cache_clear()
+        page = self.open("phone-390", "needs")
+        self.assertIn("Order first", page.locator(".tile[aria-pressed=true]").inner_text())
+        self.assertEqual(page.locator("#panel details.bin").count(), 0)                  # not grouped: nothing to open first
+        rows = page.locator("#panel .item")
+        self.assertGreaterEqual(rows.count(), 3)
+        self.assertIn("in 90 days", rows.first.inner_text())
+        def sold_figures():
+            return [int(t.split()[1]) for t in page.locator("#panel .item .chip", has_text="in 90 days").all_inner_texts()]
+        self.assertEqual(sold_figures(), sorted(sold_figures(), reverse=True))           # best sellers first
+        top = rows.first.locator(".name").inner_text()
+        with self.db.get_connection() as conn:                                           # once ordered, it goes to the end
+            conn.execute("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-19T05:00:00')", (top.upper(), top))
+        self.app_module._stock_mgmt_cache_clear()
+        page.locator("#refreshBtn").click()
+        page.wait_for_function("name => { const r = document.querySelector('#panel .item .name'); return r && r.textContent !== name; }", arg=top)
+        texts = page.locator("#panel .item").all_inner_texts()
+        ordered = ["Ordered" in text for text in texts]
+        self.assertEqual(ordered, sorted(ordered))                                       # every ordered design after every other one
+        self.assertTrue(any(text.startswith(top) and "Ordered" in text for text in texts))
+        self.assertIn("about five months", page.locator("#againNote").inner_text())       # too little history for "sold again" figures
+        self.assertEqual(page.locator("[data-count=needs]").inner_text(), str(rows.count()))
+
+    def test_a_whole_group_goes_on_the_order_list_after_a_yes(self):
+        with self.db.get_connection() as conn:
+            conn.execute("INSERT INTO sales_lines SELECT 'e' || voucher_key, date(day, '-1 day'), kind, item_key, item_name, 1 FROM sales_lines")
+            conn.execute("DELETE FROM restock_draft")
+        self.app_module._stock_mgmt_cache_clear()
+        page = self.open("phone-390", "needs")
+        headings = page.locator("#panel .firstgroup .heading").all_inner_texts()
+        self.assertTrue(headings[-1].startswith("Already ordered"), headings)
+        group = page.locator("#panel .firstgroup").first
+        waiting = group.locator(".item").count()
+        button = group.locator("button.addgroup")
+        self.assertIn(str(waiting) if waiting > 1 else "this design", button.inner_text())
+        page.once("dialog", lambda dialog: dialog.dismiss())                 # No: nothing happens
+        button.click()
+        page.wait_for_timeout(500)
+        with self.db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM restock_draft").fetchone()[0], 0)
+        page.once("dialog", lambda dialog: dialog.accept())
+        button.click()
+        page.wait_for_function("document.querySelector('#msg').textContent.includes('added to the order list')")
+        page.wait_for_timeout(800)
+        self.assertIn("added to the order list", page.inner_text("#msg"))    # the message stays after the list reloads
+        with self.db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM restock_draft").fetchone()[0], waiting)
+        self.assertIn("All of these are on your order list", page.locator("#panel .firstgroup").first.inner_text())
+        self.assertEqual(self.problems(page), [])
+
+    def test_importing_orders_from_excel_on_a_phone(self):
+        import io
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Item", "Quantity", "Ordered on"])
+        for row in (["SWIFT 3D MAT PREMIUM SEAT COVER BLACK/RED 3", 4, "01/03/2026"],           # a design the site knows
+                    ["swift-4d mat premium seat cover black red 4", 2, None],                  # differs in punctuation only
+                    ["SWIFT 9D MAT PREMIUM SEAT COVER BLACK/RED 9 VERY LONG UNKNOWN NAME THAT HAS TO WRAP", 1, None],
+                    ["ALTO K10 (2014-2019) LONG NAME FOR WRAPPING 1D MAT PREMIUM SEAT COVER BLACK/RED 1", 12, "10/03/2026"],   # already ordered
+                    ["no quantity here", None, None]):
+            ws.append(row)
+        buffer = io.BytesIO()
+        wb.save(buffer)
+        page = self.open("phone-390", "ordered")
+        page.set_input_files("#orderFile", files=[{"name": "my orders.xlsx", "mimeType": "application/octet-stream", "buffer": buffer.getvalue()}])
+        page.wait_for_selector("#importSummary")
+        summary = page.inner_text("#importSummary")
+        self.assertIn("4 order lines found in my orders.xlsx", summary)
+        self.assertIn("Nothing is saved yet", summary)
+        self.assertEqual(page.locator("#importSave").inner_text(), "Import 3 orders")             # the one already ordered starts unticked
+        self.assertIn("looks already imported", page.locator(".importline").nth(3).inner_text())
+        self.assertIn("name not recognised", page.locator(".importline").nth(2).inner_text())
+        self.assertIn("ignoring spaces", page.locator(".importline").nth(1).inner_text())
+        self.shot(page, "phone-390-import-check")
+        self.assertEqual(self.problems(page), [])
+        page.locator("#refreshBtn").click()                                                       # a reload keeps the file being checked
+        page.wait_for_timeout(800)
+        page.locator(".importline input[type=checkbox]").nth(2).uncheck()
+        self.assertEqual(page.locator("#importSave").inner_text(), "Import 2 orders")
+        with self.db.get_connection() as conn:
+            before = conn.execute("SELECT COUNT(*) FROM restock_orders").fetchone()[0]
+        page.locator("#importSave").click()
+        page.wait_for_function("document.querySelector('#msg').textContent.includes('imported')")
+        with self.db.get_connection() as conn:
+            added = [tuple(r) for r in conn.execute("SELECT item_name, qty_ordered FROM restock_orders ORDER BY id DESC LIMIT 2")]
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM restock_orders").fetchone()[0], before + 2)
+        self.assertEqual(sorted(added), [("SWIFT 3D MAT PREMIUM SEAT COVER BLACK/RED 3", 4), ("SWIFT 4D MAT PREMIUM SEAT COVER BLACK/RED 4", 2)])
+        self.assertEqual(page.locator("#importSummary").count(), 0)
+
     def test_every_car_is_listed_and_starts_closed(self):
         page = self.open("phone-390", "needs")
+        self.show_sold_out(page)
         bins = page.locator("#panel details.bin")
         self.assertEqual(bins.count(), 3)                                              # all three cars are there
         for index in range(bins.count()):

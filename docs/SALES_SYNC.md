@@ -1,6 +1,6 @@
 # Sales sync (shop PC to the website)
 
-The feeder on the shop PC already sends **stock** to the website every few minutes. After the next `SHOP_UPDATE.bat` it also sends **sales**: what sold and what came back (credit notes), item by item. The website uses it for Stock Management (Sold out, Last piece, Cars running thin, Slow stock).
+The feeder on the shop PC already sends **stock** to the website every few minutes. After the next `SHOP_UPDATE.bat` it also sends **sales**: what sold and what came back (credit notes), item by item. The website uses it for Stock Management (Order first, Sold out, Last piece, Cars running thin, Slow stock).
 
 ## How it works, in 10 lines
 

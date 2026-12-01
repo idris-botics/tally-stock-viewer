@@ -1,0 +1,247 @@
+"""Stock Management: the "Order first" list, the "sold again" figures learned from the sales history, suggested orders
+that allow for what is in stock, and the order and filter of Slow stock."""
+import unittest
+
+from tests.test_stock_needs_v2 import BASE, V2Base, day
+
+
+class OrderFirst(V2Base):
+    def a(self, n, car="CARA"):
+        return self.item(car, n)
+
+    def repeat(self, name, units, days_ago):
+        """`units` sold on two different days, the later one `days_ago`."""
+        self.sale(name, units - 1, days_ago)
+        self.sale(name, 1, days_ago + 1)
+
+    def test_it_needs_repeated_sales_and_one_piece_or_none(self):
+        self.repeat(self.a(1), 3, 10)                                            # none left, sold 3: listed
+        self.repeat(self.a(2), 3, 10); self.in_stock(self.a(2), 1)               # one left: listed
+        self.repeat(self.a(3), 9, 10); self.in_stock(self.a(3), 2)               # two left: not urgent
+        self.repeat(self.a(4), 2, 10)                                            # only sold 2
+        self.repeat(self.a(5), 9, 120)                                           # sold, but not in the last 90 days
+        self.repeat(self.a(6), 5, 10); self.sale(self.a(6), 3, 5, kind="return") # net 2
+        data = self.get("first")
+        self.assertEqual(self.names(data), [self.a(1), self.a(2)])
+        self.assertEqual([(r["in_stock"], r["sold"], r["window_days"]) for r in data["rows"]], [(0, 3, 90), (1, 3, 90)])
+        self.assertEqual(data["totals"]["first"], 2)
+
+    def test_best_sellers_first_across_cars_and_ordered_ones_last(self):
+        self.repeat(self.a(1), 12, 10)
+        self.repeat(self.a(2), 4, 10)
+        self.repeat(self.a(1, "CARB"), 8, 10)
+        self.repeat(self.a(2, "CARB"), 4, 2); self.in_stock(self.a(2, "CARB"), 1)  # same sales as CARA 2, but one is left
+        self.assertEqual(self.names(self.get("first")), [self.a(1), self.a(1, "CARB"), self.a(2), self.a(2, "CARB")])
+        self.sql("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-19T05:00:00')",
+                 (self.a(1).upper(), self.a(1)))
+        self.app_module._stock_mgmt_cache_clear()
+        rows = self.get("first")["rows"]
+        self.assertEqual([r["item_name"] for r in rows], [self.a(1, "CARB"), self.a(2), self.a(2, "CARB"), self.a(1)])
+        self.assertIsNotNone(rows[-1]["open_order"])
+        self.assertEqual([r["car"] for r in rows], ["CARB", "CARA", "CARB", "CARA"])
+
+    def test_one_big_bill_is_not_steady_selling(self):
+        self.sale(self.a(1), 40, 10)                                             # all on one day
+        self.in_stock(self.a(2), 1); self.sale(self.a(2), 40, 10); self.sale(self.a(2), 40, 10)      # two bills, same day
+        self.repeat(self.a(3), 3, 10)
+        self.assertEqual(self.names(self.get("first")), [self.a(3)])
+        sold = {r["item_name"]: r for r in self.get("sold")["rows"]}
+        self.assertEqual((sold[self.a(1)]["repeat_90"], sold[self.a(1)]["again_percent"]), (False, None))
+        self.assertEqual(self.names(self.get("last")), [self.a(2)])              # still on the other lists
+
+    def test_the_minimum_is_a_setting_and_search_filters_it(self):
+        self.repeat(self.a(1), 3, 10); self.repeat(self.a(1, "CARB"), 6, 10)
+        self.assertEqual(self.names(self.get("first", q="cara")), [self.a(1)])
+        self.setting(first_min_sold=5)
+        self.assertEqual(self.names(self.get("first")), [self.a(1, "CARB")])
+        for bad in (1, 51, "3"):
+            self.assertEqual(self.admin.post(BASE + "/settings", json={"first_min_sold": bad}).status_code, 400, bad)
+
+    def test_dealers_cannot_read_it(self):
+        self.assertNotEqual(self.dealer.get(BASE + "/data", query_string={"tab": "needs", "section": "first"}).status_code, 200)
+
+
+class SuggestedOrderAllowsForStock(V2Base):
+    def row(self, name):
+        return [r for r in self.get("first")["rows"] if r["item_name"] == name][0]
+
+    def test_an_order_never_takes_a_design_above_the_most_the_shop_keeps(self):
+        name = self.item("CARA", 1)
+        self.sale(name, 11, 10); self.sale(name, 1, 11); self.in_stock(name, 1)
+        self.assertEqual(self.row(name)["suggested_qty"], 2)                     # keeps 3, has 1
+        self.setting(keep_max=5)
+        self.assertEqual(self.row(name)["suggested_qty"], 3)                     # about a month of sales is 4, has 1
+        self.setting(keep_max=1)
+        self.assertEqual(self.row(name)["suggested_qty"], 1)                     # never suggests ordering nothing
+
+    def test_the_usual_level_from_the_last_restock_counts_what_is_there(self):
+        name = self.item("CARA", 1)
+        self.sale(name, 11, 10); self.sale(name, 1, 11); self.in_stock(name, 1)
+        self.event(name, 0, 2, 30)                                               # was last restocked to 2
+        self.assertEqual(self.row(name)["suggested_qty"], 1)
+
+
+class SoldAgain(V2Base):
+    """30 designs that sell 4 every 30 days, and 30 that sold a single piece once, over 200 days."""
+    cars = ["CARA"]
+    items_per_car = 60
+
+    def fill(self, regular=30, once=30, oldest=180):
+        rows, number = [], 0
+        for n in range(1, regular + 1):
+            for ago in range(0, oldest + 1, 30):
+                number += 1
+                rows.append((f"{number:08x}", day(ago), "sale", self.item("CARA", n).upper(), self.item("CARA", n), 4))
+        for n in range(31, 31 + once):
+            number += 1
+            rows.append((f"{number:08x}", day(120), "sale", self.item("CARA", n).upper(), self.item("CARA", n), 1))
+        rows.append(("ffffffff", day(199), "sale", "OLDEST", "OLDEST", 1))       # how far back the history reaches
+        with self.db.get_connection() as conn:
+            conn.executemany("INSERT INTO sales_lines VALUES (?, ?, ?, ?, ?, ?)", rows)
+        self.app_module._stock_mgmt_cache_clear()
+
+    def groups(self, data):
+        return {g["label"]: g["percent"] for g in data["sell_again"]["groups"]}
+
+    def test_it_learns_how_often_each_kind_of_design_sold_again(self):
+        self.fill()
+        data = self.get("first")
+        self.assertEqual(data["sell_again"]["dates"], 12)
+        self.assertEqual((data["sell_again"]["past_days"], data["sell_again"]["days"]), (90, 30))
+        got = self.groups(data)
+        self.assertEqual((got["1"], got["10 or more"]), (0, 100))
+        self.assertEqual((got["2"], got["3 or 4"], got["5 to 9"]), (None, None, None))      # too few cases to say
+        self.assertEqual({r["again_percent"] for r in data["rows"]}, {100})
+
+    def test_a_short_history_says_nothing(self):
+        self.sale(self.item("CARA", 1), 5, 10); self.sale(self.item("CARA", 1), 5, 80)
+        data = self.get("first")
+        self.assertIsNone(data["sell_again"])
+        self.assertIsNone(data["rows"][0]["again_percent"])
+
+    def test_a_group_with_too_few_cases_gives_no_figure(self):
+        self.fill(regular=30, once=3)                                            # 3 designs on 11 dates: 33 cases
+        data = self.get("first")
+        self.assertIsNone(self.groups(data)["1"])
+        self.assertEqual(self.groups(data)["10 or more"], 100)
+
+    def test_the_figures_follow_the_sales_when_they_change(self):
+        self.fill()
+        self.assertEqual(self.groups(self.get("first"))["1"], 0)
+        # every one-off design sells again a fortnight after each past date that had counted it
+        with self.db.get_connection() as conn:
+            conn.executemany("INSERT INTO sales_lines VALUES (?, ?, 'sale', ?, ?, 1)",
+                             [(f"{9000 + n * 100 + ago:08x}", day(ago), self.item("CARA", n).upper(), self.item("CARA", n))
+                              for n in range(31, 61) for ago in (90, 62, 34, 6)])
+        self.app_module._stock_mgmt_cache_clear()
+        got = self.groups(self.get("first"))
+        self.assertTrue(got["1"] is None or got["1"] > 50, got)
+
+    def test_a_share_never_falls_as_sales_rise(self):
+        never_falling = self.app_module._stock_never_falling
+        self.assertEqual([round(x, 3) for x in never_falling([(0.5, 100), (0.3, 100), (0.9, 50)])], [0.4, 0.4, 0.9])
+        self.assertEqual([round(x, 3) for x in never_falling([(0.2, 10), (0.6, 30), (0.1, 10), (0.5, 50)])], [0.2, 0.475, 0.475, 0.5])
+        self.assertEqual([self.app_module._stock_again_group(u) for u in (1, 2, 3, 4, 5, 9, 10, 400)], [0, 1, 2, 2, 3, 3, 4, 4])
+
+
+class LastYear(V2Base):
+    def figures(self):
+        return {r["item_name"]: r["last_year"] for r in self.get("sold")["rows"]}
+
+    def test_it_is_what_sold_in_the_30_days_from_a_year_ago_once_the_history_reaches_that_far(self):
+        a = lambda n: self.item("CARA", n)
+        for n in (1, 2, 3):
+            self.sale(a(n), 1, 20)                                   # sold lately, so each is on Sold out
+        self.sale(a(1), 4, 365); self.sale(a(1), 2, 336)             # both ends of the window
+        self.sale(a(2), 5, 335); self.sale(a(2), 5, 366)             # just outside it
+        self.sale(a(3), 3, 350); self.sale(a(3), 3, 349, kind="return")
+        self.sale("OLDEST", 1, 400)
+        self.assertEqual(self.figures(), {a(1): 6, a(2): None, a(3): None})
+
+    def test_a_shorter_history_gives_no_figure(self):
+        name = self.item("CARA", 1)
+        self.sale(name, 1, 20); self.sale(name, 4, 350)              # the history does not reach a full year back
+        self.assertEqual(self.figures(), {name: None})
+
+
+class AddingAGroup(V2Base):
+    def add(self, items, client=None):
+        return (client or self.admin).post(BASE + "/draft", json={"action": "add_many", "items": items})
+
+    def draft(self):
+        with self.db.get_connection() as conn:
+            return [tuple(r) for r in conn.execute("SELECT item_key, qty, note FROM restock_draft ORDER BY item_key")]
+
+    def test_it_adds_what_is_missing_and_keeps_what_the_admin_already_chose(self):
+        a = lambda n: self.item("CARA", n)
+        self.assertEqual(self.admin.post(BASE + "/draft", json={"action": "add", "item_name": a(1), "qty": 9, "note": "mine"}).status_code, 200)
+        response = self.add([{"item_name": a(1), "qty": 2}, {"item_name": a(2).lower(), "qty": 3}])
+        self.assertEqual((response.status_code, response.get_json()), (200, {"ok": True, "added": 1, "already": 1}))
+        self.assertEqual(self.draft(), [(a(1), 9, "mine"), (a(2), 3, None)])
+
+    def test_one_bad_item_adds_none(self):
+        good = {"item_name": self.item("CARA", 1), "qty": 1}
+        for items in ([], [good, {"item_name": "", "qty": 1}], [good, {"item_name": self.item("CARA", 2), "qty": 0}],
+                      [good, {"item_name": "NOT A DESIGN", "qty": 1}], [good, "x"], [good] * 2001, None):
+            self.assertEqual(self.add(items).status_code, 400, str(items)[:80])
+        self.assertEqual(self.draft(), [])
+
+    def test_only_an_admin(self):
+        for client in (self.anon, self.dealer):
+            self.assertNotEqual(self.add([{"item_name": self.item("CARA", 1), "qty": 1}], client).status_code, 200)
+        self.assertEqual(self.draft(), [])
+
+
+class KeptForPreviousYears(V2Base):
+    def test_sales_two_and_three_years_old_are_not_pruned(self):
+        self.assertGreaterEqual(self.app_module.SALES_RETENTION_DAYS, 1100)
+
+
+class ThinCarsByWhatTheyMiss(V2Base):
+    def test_with_no_dealer_opens_the_car_missing_the_better_sellers_comes_first(self):
+        for car, in_stock, units in (("CARA", 3, 5), ("CARB", 1, 1)):            # CARB has the lower share, CARA misses more sales
+            for n in range(1, in_stock + 1):
+                self.in_stock(self.item(car, n), 1)
+            for n in range(in_stock + 1, 9):
+                self.sale(self.item(car, n), units, 20)
+        rows = self.get("thin")["rows"]
+        self.assertEqual([(r["car_name"], r["missing_sold_90"]) for r in rows], [("CARA", 25), ("CARB", 7)])
+
+
+class SlowStockOrderAndFilter(V2Base):
+    def setUp(self):
+        super().setUp()
+        with self.db.get_connection() as conn:
+            conn.execute("DELETE FROM stock_state")
+            conn.execute("DELETE FROM stock_events")
+        a = lambda n: self.item("CARA", n)
+        self.sale(a(9), 1, 200)                                 # how far back the history reaches
+        self.sale(a(1), 1, 150); self.in_stock(a(1), 1)         # waiting 150 days
+        self.sale(a(2), 1, 70); self.in_stock(a(2), 9)          # waiting 70 days, most pieces
+        self.in_stock(a(3), 4)                                  # never sold: waiting since the history began
+        self.sale(a(4), 1, 5); self.in_stock(a(4), 50)          # sold lately: not slow
+
+    def slow(self, **params):
+        response = self.admin.get(BASE + "/data", query_string=dict(tab="slow", **params))
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return response.get_json()
+
+    def test_longest_waiting_stays_the_default_and_pieces_is_a_choice(self):
+        a = lambda n: self.item("CARA", n)
+        self.assertEqual([r["item_name"] for r in self.slow()["rows"]], [a(3), a(1), a(2)])
+        self.assertEqual([r["item_name"] for r in self.slow(sort="pieces")["rows"]], [a(2), a(3), a(1)])
+
+    def test_the_totals_cover_the_whole_list_and_single_pieces_can_be_left_out(self):
+        data = self.slow()
+        self.assertEqual(data["summary"], {"designs": 3, "pieces": 14, "never_sold": 1})
+        self.assertEqual(data["sales_since"], day(200))
+        two = self.slow(min_qty=2)
+        self.assertEqual((two["summary"]["designs"], two["summary"]["pieces"], two["total"]), (2, 13, 2))
+
+    def test_odd_values_are_refused(self):
+        for params in ({"sort": "name"}, {"min_qty": 0}, {"min_qty": 3}):
+            self.assertEqual(self.admin.get(BASE + "/data", query_string=dict(tab="slow", **params)).status_code, 400, params)
+
+
+if __name__ == "__main__":
+    unittest.main()

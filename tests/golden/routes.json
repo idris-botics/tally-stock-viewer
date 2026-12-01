@@ -56,9 +56,9 @@
   "type": "application/json"
  },
  "admin_locked GET /admin/stock_mgmt": {
-  "body": "b677ae9534",
+  "body": "c244f765f3",
   "cache": "",
-  "len": 53064,
+  "len": 72371,
   "location": "",
   "status": 200,
   "type": "text/html"
@@ -703,6 +703,14 @@
   "status": 400,
   "type": "application/json"
  },
+ "admin_locked POST /admin/stock_mgmt/import": {
+  "body": "85d43783ef",
+  "cache": "no-store",
+  "len": 27,
+  "location": "",
+  "status": 400,
+  "type": "application/json"
+ },
  "admin_locked POST /admin/stock_mgmt/orders": {
   "body": "85d43783ef",
   "cache": "no-store",
@@ -984,9 +992,9 @@
   "type": "application/json"
  },
  "admin_unlocked GET /admin/stock_mgmt": {
-  "body": "b677ae9534",
+  "body": "c244f765f3",
   "cache": "",
-  "len": 53064,
+  "len": 72371,
   "location": "",
   "status": 200,
   "type": "text/html"
@@ -1624,6 +1632,14 @@
   "type": "application/json"
  },
  "admin_unlocked POST /admin/stock_mgmt/draft": {
+  "body": "85d43783ef",
+  "cache": "no-store",
+  "len": 27,
+  "location": "",
+  "status": 400,
+  "type": "application/json"
+ },
+ "admin_unlocked POST /admin/stock_mgmt/import": {
   "body": "85d43783ef",
   "cache": "no-store",
   "len": 27,
@@ -2559,6 +2575,14 @@
   "status": 401,
   "type": "application/json"
  },
+ "anonymous POST /admin/stock_mgmt/import": {
+  "body": "ee2876c01a",
+  "cache": "no-store",
+  "len": 27,
+  "location": "",
+  "status": 401,
+  "type": "application/json"
+ },
  "anonymous POST /admin/stock_mgmt/orders": {
   "body": "ee2876c01a",
   "cache": "no-store",
@@ -3480,6 +3504,14 @@
   "type": "application/json"
  },
  "dealer POST /admin/stock_mgmt/draft": {
+  "body": "9d21e23c8b",
+  "cache": "no-store",
+  "len": 34,
+  "location": "",
+  "status": 403,
+  "type": "application/json"
+ },
+ "dealer POST /admin/stock_mgmt/import": {
   "body": "9d21e23c8b",
   "cache": "no-store",
   "len": 34,

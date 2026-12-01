@@ -6377,6 +6377,7 @@ STOCK_MGMT_MAX_LINES = 2000
 STOCK_MGMT_TABS = ("needs", "order", "ordered", "slow")
 STOCK_MGMT_SETTING_LIMITS = {          # key -> (lowest, highest, default)
     "keep_max": (1, 10, 3),                # the most pieces the shop keeps of one design
+    "first_min_sold": (2, 50, 3),          # units sold in the last 90 days for a design to be on "Order first"
     "min_sold": (1, 50, 1),                # units a sold-out design must have sold in the window to be listed
     "window_days": (30, 365, 90),          # only 30, 90 or 365 (STOCK_MGMT_WINDOW_CHOICES)
     "last_piece_min_sold": (1, 50, 2),     # units a last piece must have sold in the last 180 days
@@ -6577,8 +6578,96 @@ def _stock_car_interest(conn, include_admin):
     return counts
 
 
-STOCK_NEEDS_SECTIONS = ("sold", "last", "thin")
+STOCK_NEEDS_SECTIONS = ("first", "sold", "last", "thin")
+STOCK_SLOW_SORTS = ("waiting", "pieces")
 _SALES_NET = "CASE WHEN kind = 'sale' THEN qty ELSE -qty END"
+
+# "How often did designs like this sell again?" -- learned from the shop's own sales (_stock_sell_again).
+STOCK_AGAIN_PAST_DAYS = 90            # designs are grouped by what they sold in this many days before a past date
+STOCK_AGAIN_DAYS = 30                 # ... and checked for a sale in this many days from that date
+STOCK_AGAIN_STEP_DAYS = 7             # one past date a week
+STOCK_AGAIN_MIN_DATES = 4             # fewer past dates than this: say nothing yet
+STOCK_AGAIN_MAX_DATES = 53
+STOCK_AGAIN_MIN_SEEN = 100            # a group needs this many cases before its share is shown
+STOCK_AGAIN_GROUPS = ((1, "1"), (2, "2"), (3, "3 or 4"), (5, "5 to 9"), (10, "10 or more"))     # (lowest units, label)
+
+
+def _stock_again_group(units):
+    """The index in STOCK_AGAIN_GROUPS for a design that sold `units` (1 or more)."""
+    return sum(1 for lowest, _label in STOCK_AGAIN_GROUPS if units >= lowest) - 1
+
+
+def _stock_never_falling(shares):
+    """[(share, weight)] -> shares that never go down as sales go up: neighbours in the wrong order are averaged together
+    (pool adjacent violators), so a small group's noise cannot say that selling more makes a design less likely to sell."""
+    blocks = []                                                    # [share, weight, how many groups]
+    for share, weight in shares:
+        blocks.append([share, weight, 1])
+        while len(blocks) > 1 and blocks[-2][0] > blocks[-1][0]:
+            high, low = blocks.pop(-2), blocks.pop()
+            total = high[1] + low[1]
+            blocks.append([(high[0] * high[1] + low[0] * low[1]) / total, total, high[2] + low[2]])
+    return [block[0] for block in blocks for _ in range(block[2])]
+
+
+_stock_again_cache = {"signature": None, "value": None}      # these figures change only when the sales do
+
+
+def _stock_sell_again(conn, covered_from):
+    """_stock_sell_again_compute(), kept until the stored sales or how far back they reach change. The signature is cheap on
+    purpose (every calculation asks for it): the number of rows, the newest row, the first and last day, and the time of
+    the last push the site accepted, which changes even when a push replaces rows by the same number of rows."""
+    signature = tuple(conn.execute("SELECT (SELECT COUNT(*) FROM sales_lines), (SELECT MAX(rowid) FROM sales_lines), "
+                                   "(SELECT MIN(day) FROM sales_lines), (SELECT MAX(day) FROM sales_lines)").fetchone())
+    signature += (_capture_meta_get(conn, "sales_last_accepted"), covered_from)
+    with _STOCK_MGMT_LOCK:
+        if _stock_again_cache["signature"] == signature:
+            return _stock_again_cache["value"]
+    value = _stock_sell_again_compute(conn, covered_from)
+    with _STOCK_MGMT_LOCK:
+        _stock_again_cache.update(signature=signature, value=value)
+    return value
+
+
+def _stock_sell_again_compute(conn, covered_from):
+    """Of the designs that had sold N units in the 90 days before a past date, what share sold again in the 30 days from
+    it. Looked at once a week, and only where both stretches lie inside the sales history. None while that history is too
+    short. The stock on those past dates is not known, so a design that had nothing to sell counts as "not sold again"."""
+    from bisect import bisect_left
+    from itertools import groupby
+
+    last_day = conn.execute("SELECT MAX(day) FROM sales_lines").fetchone()[0]
+    if not covered_from or not last_day:
+        return None
+    earliest = _ordinal(covered_from) + STOCK_AGAIN_PAST_DAYS
+    newest = _ordinal(last_day) - STOCK_AGAIN_DAYS + 1
+    cutoffs = list(range(newest, earliest - 1, -STOCK_AGAIN_STEP_DAYS))[:STOCK_AGAIN_MAX_DATES]
+    if len(cutoffs) < STOCK_AGAIN_MIN_DATES:
+        return None
+    since = datetime.fromordinal(cutoffs[-1] - STOCK_AGAIN_PAST_DAYS).date().isoformat()
+    seen, again = [0] * len(STOCK_AGAIN_GROUPS), [0] * len(STOCK_AGAIN_GROUPS)
+    rows = conn.execute(f"SELECT item_key, day, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? GROUP BY item_key, day ORDER BY item_key, day", (since,))
+    for _key, lines in groupby(rows, key=lambda row: row[0]):      # one design at a time: only its own days are held
+        days, running = [], [0]
+        for _item, day_text, net in lines:
+            days.append(_ordinal(day_text))
+            running.append(running[-1] + net)
+        for cutoff in cutoffs:
+            start, middle = bisect_left(days, cutoff - STOCK_AGAIN_PAST_DAYS), bisect_left(days, cutoff)
+            units = running[middle] - running[start]
+            if units <= 0:
+                continue
+            group = _stock_again_group(units)
+            seen[group] += 1
+            if running[bisect_left(days, cutoff + STOCK_AGAIN_DAYS)] - running[middle] > 0:
+                again[group] += 1
+    enough = [i for i in range(len(seen)) if seen[i] >= STOCK_AGAIN_MIN_SEEN]
+    if not enough:
+        return None
+    shares = dict(zip(enough, _stock_never_falling([(again[i] / seen[i], seen[i]) for i in enough])))
+    return {"dates": len(cutoffs), "days": STOCK_AGAIN_DAYS, "past_days": STOCK_AGAIN_PAST_DAYS,
+            "groups": [{"label": label, "percent": int(shares[i] * 100 + 0.5) if i in shares else None, "seen": seen[i]}
+                       for i, (_lowest, label) in enumerate(STOCK_AGAIN_GROUPS)]}
 
 
 def _ordinal(day_text):
@@ -6589,7 +6678,7 @@ def _ordinal(day_text):
 
 
 def _stock_needs_compute(conn, settings):
-    """Everything the three Needs-restocking lists are made of, from the sales lines the shop pushes, the stock now, the
+    """Everything the Needs-restocking lists are made of, from the sales lines the shop pushes, the stock now, the
     stock changes the site has seen and the car interest in the Usage Charts activity log. Net sold = units sold minus
     units returned, never below 0. Computed once per (data, settings) and cached by the caller."""
     state = _stock_state_map(conn)
@@ -6600,12 +6689,14 @@ def _stock_needs_compute(conn, settings):
     window = settings["window_days"]
     d_window, d90, d180, d365 = (_ist_day_minus(n - 1) for n in (window, 90, 180, 365))
     sales = {}
-    for key, net_w, net_90, net_180, net_365, last in conn.execute(
+    for key, net_w, net_90, net_180, net_365, last, first_90 in conn.execute(
             f"SELECT item_key, SUM(CASE WHEN day >= ? THEN {_SALES_NET} ELSE 0 END), "
             f"SUM(CASE WHEN day >= ? THEN {_SALES_NET} ELSE 0 END), SUM(CASE WHEN day >= ? THEN {_SALES_NET} ELSE 0 END), "
-            f"SUM({_SALES_NET}), MAX(CASE WHEN kind = 'sale' THEN day END) FROM sales_lines WHERE day >= ? GROUP BY item_key",
-            (d_window, d90, d180, d365)):
-        sales[key] = {"name": None, "w": max(0, net_w), "n90": max(0, net_90), "n180": max(0, net_180), "n365": net_365, "last": last}
+            f"SUM({_SALES_NET}), MAX(CASE WHEN kind = 'sale' THEN day END), MIN(CASE WHEN kind = 'sale' AND day >= ? THEN day END) "
+            "FROM sales_lines WHERE day >= ? GROUP BY item_key",
+            (d_window, d90, d180, d90, d365)):
+        sales[key] = {"name": None, "w": max(0, net_w), "n90": max(0, net_90), "n180": max(0, net_180), "n365": net_365, "last": last,
+                      "repeat": first_90 is not None and first_90 != last}     # sold on at least two different days in the last 90
     unknown = [key for key in sales if key not in catalogue["items"]]       # names are only needed for designs the catalogue does not know
     for start in range(0, len(unknown), 500):
         chunk = unknown[start:start + 500]
@@ -6620,17 +6711,45 @@ def _stock_needs_compute(conn, settings):
     for key, after in conn.execute("SELECT item_key, qty_after FROM stock_events WHERE qty_after > qty_before AND day_ist >= ? ORDER BY day_ist, id", (d365,)):
         usual[key] = after                                         # the last one wins: the most recent restock
     keep_max = settings["keep_max"]
+    sell_again = _stock_sell_again(conn, covered_from)
+    last_year = {}                    # {item_key: net units in the 30 days that start a year before today}
+    year_ago = _ist_day_minus(365)
+    if covered_from is not None and covered_from <= year_ago:
+        last_year = {key: net for key, net in conn.execute(
+            f"SELECT item_key, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? AND day <= ? GROUP BY item_key",
+            (year_ago, _ist_day_minus(336))) if net > 0}
+
+    def on_hand(key):
+        return state[key][1] if key in state else 0
 
     def suggested(key):
-        if key in usual:
-            return min(keep_max, max(1, usual[key]))
-        return min(keep_max, max(1, int(math.ceil((sales.get(key) or {}).get("n90", 0) / 3.0))))
+        """How many to ORDER: up to the usual stock level (the last restock, else about a month of sales), never above the
+        most the shop keeps, less what is in stock now. At least 1."""
+        target = usual[key] if key in usual else int(math.ceil((sales.get(key) or {}).get("n90", 0) / 3.0))
+        return max(1, min(keep_max, max(1, target)) - on_hand(key))
+
+    def again_percent(units, repeat):
+        if not sell_again or units <= 0 or (units >= 3 and not repeat):      # one bulk bill says little about repeat sales
+            return None
+        return sell_again["groups"][_stock_again_group(units)]["percent"]
 
     def make_row(key, name, sold, window_days, last, since, car=None):
         entry = catalogue["items"].get(key)
+        recent, repeat = (sales.get(key) or {}).get("n90", 0), (sales.get(key) or {}).get("repeat", False)
         return {"item_key": key, "item_name": entry[0] if entry else name or key, "car": car or _stock_car_of(key, catalogue), "sold": sold,
                 "window_days": window_days, "last_sold": last, "sold_out_since": since, "open_order": orders.get(key),
-                "on_order_list": key in on_list, "suggested_qty": suggested(key)}
+                "on_order_list": key in on_list, "suggested_qty": suggested(key), "in_stock": on_hand(key), "sold_90": recent,
+                "repeat_90": repeat, "again_percent": again_percent(recent, repeat), "last_year": last_year.get(key)}
+
+    # 0. order first: sells repeatedly (on different days) and has one piece or none. One flat list, best sellers first; already ordered ones last.
+    first_rows = []
+    for key, rec in sales.items():
+        if rec["n90"] >= settings["first_min_sold"] and rec["repeat"] and on_hand(key) <= 1:      # one big bill is not steady selling
+            first_rows.append(((key in orders, -rec["n90"], on_hand(key), -_ordinal(rec["last"]), key),
+                               (key, rec["name"] or (state[key][0] if key in state else None), rec["n90"], 90, rec["last"],
+                                None if key in state else zero_events.get(key, (None, None))[1], _stock_car_of(key, catalogue))))
+    first_rows.sort(key=lambda pair: pair[0])
+    first_rows = [entry for _sort, entry in first_rows]
 
     # 1. sold out: not in stock, sold enough in the window (or, with no sales covering the window, dropped to zero in it)
     candidates = {}
@@ -6668,8 +6787,10 @@ def _stock_needs_compute(conn, settings):
         in_stock = sum(1 for k in active if k in state)
         if in_stock * 100 <= settings["thin_ratio_percent"] * len(active):
             opens = interest.get(car_key, 0)
-            thin.append(((-opens, in_stock / len(active), car_name), {
-                "car_key": car_key, "car_name": car_name, "in_stock": in_stock, "active": len(active), "sold_out": len(active) - in_stock, "opens": opens}))
+            missing = sum(sales[k]["n90"] for k in active if k not in state and k in sales)     # what the missing designs sold lately
+            thin.append(((-opens, -missing, in_stock / len(active), car_name), {
+                "car_key": car_key, "car_name": car_name, "in_stock": in_stock, "active": len(active), "sold_out": len(active) - in_stock,
+                "opens": opens, "missing_sold_90": missing}))
     thin.sort(key=lambda pair: pair[0])
 
     def car_items(car_key):
@@ -6693,8 +6814,9 @@ def _stock_needs_compute(conn, settings):
     history_note = None                                            # sales exist but do not reach back over the window yet
     if first_day is not None and not covers:
         history_note = f"Based on sales since {covered_from}. Older history is still loading."
-    return {"sold": sold_rows, "last": last_rows, "thin": [row for _key, row in thin], "car_items": car_items, "banner": banner,
-            "tracking": tracking, "settings": settings, "make_row": make_row, "history_note": history_note}
+    return {"first": first_rows, "sold": sold_rows, "last": last_rows, "thin": [row for _key, row in thin], "car_items": car_items,
+            "banner": banner, "tracking": tracking, "settings": settings, "make_row": make_row, "history_note": history_note,
+            "sell_again": sell_again}
 
 
 def _stock_group_light(pairs):
@@ -6718,18 +6840,19 @@ def _stock_tab_needs(conn, section, q, page, block, car):
             return entries
         return [e for e in entries if query in e[0] or query in _stock_item_key(e[6])]
 
-    lists = {"sold": keep_items(data["sold"]), "last": keep_items(data["last"]),
+    lists = {"first": keep_items(data["first"]), "sold": keep_items(data["sold"]), "last": keep_items(data["last"]),
              "thin": [r for r in data["thin"] if not query or query in r["car_key"]]}
     if block == "car_items":
         rows = data["car_items"](_stock_item_key(car))
     else:
         rows = lists[section]
     payload = _stock_page(rows, page)
-    if block != "car_items" and section in ("sold", "last"):
+    if block != "car_items" and section in ("first", "sold", "last"):
         make_row = data["make_row"]
         payload["rows"] = [make_row(*entry) for entry in payload["rows"]]       # the page's rows only
     payload.update(tab="needs", section=section, block=block, totals={name: len(rows_) for name, rows_ in lists.items()},
-                   settings=data["settings"], tracking=data["tracking"], banner=data["banner"], history_note=data["history_note"])
+                   settings=data["settings"], tracking=data["tracking"], banner=data["banner"], history_note=data["history_note"],
+                   sell_again=data["sell_again"])
     return payload
 
 
@@ -6786,12 +6909,26 @@ def _stock_tab_ordered(conn, page):
                   "WHERE status = 'received' AND received_at_utc >= ? ORDER BY received_at_utc DESC, id DESC LIMIT ?",
                   (cutoff, STOCK_MGMT_PAGE_SIZE))]
     payload = _stock_page([r[1] for r in rows], page)
+    for order in payload["rows"]:                                  # an unknown name is never marked received by itself
+        order["linked"] = _stock_item_is_known(conn, order["item_key"])
     payload.update(tab="ordered", open=payload.pop("rows"), recent=recent, tracking=_stock_tracking_info(conn),
                    can_undo=_stock_last_action(conn) is not None)
     return payload
 
 
-def _stock_tab_slow(conn, days, q, page):
+def _stock_slow_page(rows, page, order):
+    """`rows` is [(longest-waiting sort key, row)]. Sorts them (longest waiting, or most pieces first) and returns one
+    page, with the totals for the whole list."""
+    if order == "pieces":
+        rows.sort(key=lambda pair: (-pair[1]["qty"], pair[0]))
+    else:
+        rows.sort(key=lambda pair: pair[0])
+    payload = _stock_page([row for _key, row in rows], page)
+    payload["summary"] = {"designs": len(rows), "pieces": sum(row["qty"] for _key, row in rows)}
+    return payload
+
+
+def _stock_tab_slow(conn, days, q, page, order="waiting", min_qty=1):
     """Items in stock that have not sold for at least `days` days. From the sales history when it reaches back at least
     that far (last day with a 'sale' line; an item never sold in that history counts from the history's first day);
     otherwise from the stock changes the site has seen, with the 'tracking only since' message."""
@@ -6804,7 +6941,7 @@ def _stock_tab_slow(conn, days, q, page):
         arrived = {row[0]: row[1] for row in conn.execute("SELECT item_key, MAX(day_ist) FROM stock_events WHERE qty_before = 0 AND qty_after > 0 GROUP BY item_key")}
         rows = []
         for key, (name, qty) in _stock_state_map(conn).items():
-            if query and query not in key:
+            if (query and query not in key) or qty < min_qty:
                 continue
             since = last_sale.get(key) or first_day
             if arrived.get(key) and arrived[key] > since:                 # it came into stock after its last sale: it has only just started waiting
@@ -6813,9 +6950,9 @@ def _stock_tab_slow(conn, days, q, page):
             if sitting >= days:
                 rows.append(((-sitting, -qty, key), {"item_key": key, "item_name": name, "qty": qty, "last_sold": last_sale.get(key),
                                                      "last_decrease": last_sale.get(key), "days_sitting": sitting}))
-        rows.sort(key=lambda pair: pair[0])
-        payload = _stock_page([row for _key, row in rows], page)
-        payload.update(tab="slow", days=days, tracking=tracking, source="sales")
+        payload = _stock_slow_page(rows, page, order)
+        payload["summary"]["never_sold"] = sum(1 for _key, row in rows if not row["last_sold"])
+        payload.update(tab="slow", days=days, tracking=tracking, source="sales", sales_since=first_day)
         return payload
     payload = {"tab": "slow", "days": days, "tracking": tracking, "source": "stock_changes"}
     if tracking["stock_since"] is None or tracking["stock_days"] < days:
@@ -6834,16 +6971,15 @@ def _stock_tab_slow(conn, days, q, page):
         "SELECT item_key, MAX(day_ist) FROM stock_events WHERE qty_before = 0 AND qty_after > 0 GROUP BY item_key")}
     rows = []
     for key, (name, qty) in _stock_state_map(conn).items():
-        if query and query not in key:
+        if (query and query not in key) or qty < min_qty:
             continue
         sitting_since = max(datetime.strptime(d, "%Y-%m-%d").date() for d in
                             (last_decrease.get(key) or tracking["stock_since"], last_arrival.get(key) or tracking["stock_since"]))
         sitting = (today - max(sitting_since, started)).days
         if sitting >= days:
-            rows.append((-sitting, -qty, key, {"item_key": key, "item_name": name, "qty": qty,
-                                              "last_decrease": last_decrease.get(key), "days_sitting": sitting}))
-    rows.sort(key=lambda r: r[:3])
-    payload.update(_stock_page([r[3] for r in rows], page))
+            rows.append(((-sitting, -qty, key), {"item_key": key, "item_name": name, "qty": qty,
+                                                 "last_decrease": last_decrease.get(key), "days_sitting": sitting}))
+    payload.update(_stock_slow_page(rows, page, order))
     return payload
 
 
@@ -6871,7 +7007,13 @@ def _stock_mgmt_args():
     car = (args.get("car") or "").strip()
     if len(car) > 200:
         raise _StockMgmtError("Car name is too long")
-    return dict(tab=tab, q=q, page=page, section=section, days=days, block=block, car=car)
+    sort = args.get("sort", "waiting")
+    if sort not in STOCK_SLOW_SORTS:
+        raise _StockMgmtError("Unknown sort order")
+    min_qty = args.get("min_qty", 1, type=int)
+    if min_qty not in (1, 2):
+        raise _StockMgmtError("min_qty must be 1 or 2")
+    return dict(tab=tab, q=q, page=page, section=section, days=days, block=block, car=car, sort=sort, min_qty=min_qty)
 
 
 def _stock_mgmt_json_body():
@@ -6910,7 +7052,7 @@ def stock_mgmt_data():
                     return _stock_tab_order(conn)
                 if tab == "ordered":
                     return _stock_tab_ordered(conn, params["page"])
-                return _stock_tab_slow(conn, params["days"], params["q"], params["page"])
+                return _stock_tab_slow(conn, params["days"], params["q"], params["page"], params["sort"], params["min_qty"])
         return jsonify(_stock_mgmt_cached(key, compute))
     except Exception as exc:
         return _stock_mgmt_failure(exc)
@@ -6992,16 +7134,58 @@ def _stock_export_workbook(conn, what):
     return wb, "orders-" + today.isoformat()
 
 
+def _stock_import_template():
+    """A blank sheet for Import from Excel. Only the headings are on the first sheet, so nothing in it is imported."""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Orders"
+    _xl_header(ws, 1, ("Item", "Quantity", "Ordered on", "Expected", "Note"), (56, 12, 16, 16, 40))
+    help_sheet = wb.create_sheet("How to fill in")
+    help_sheet.column_dimensions["A"].width = 100
+    for row, line in enumerate((
+            "Type one order per row on the Orders sheet. Item and Quantity are needed; the other columns can be left empty.",
+            "Item: the design's name as it is in Tally. A name the website does not know is kept, but is not marked received by itself.",
+            "Ordered on and Expected: a date such as 31/12/2026 (day first). An empty Ordered on means today.",
+            "Then on the website: Stock Management, Ordered, Import from Excel. You can check everything before it is saved."), start=1):
+        _xl_set(help_sheet, row, 1, line)
+    return wb
+
+
+def _stock_sales_csv(conn):
+    """Every stored sales line as CSV: day, sale or return, item, quantity and an anonymous bill number. This is all the
+    site has about sales; no accounts, passwords, customers or prices are in it."""
+    import csv
+    import io
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\r\n")
+    writer.writerow(("day", "kind", "item", "quantity", "bill"))
+    safe = lambda value: "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value   # never a spreadsheet formula
+    for day, kind, name, qty, voucher in conn.execute(
+            "SELECT day, kind, item_name, qty, voucher_key FROM sales_lines ORDER BY day, voucher_key, kind, item_key"):
+        writer.writerow((day, kind, safe(name or ""), qty, voucher[:16]))
+    return BytesIO(text.getvalue().encode("utf-8-sig"))
+
+
 @app.route("/admin/stock_mgmt/export")
 @admin_required
 def stock_mgmt_export():
-    """Excel download of the order list (?what=order, the default) or of the placed orders (?what=ordered)."""
+    """Excel download of the order list (?what=order, the default), of the placed orders (?what=ordered) or of a blank
+    order sheet to fill in and import (?what=template); ?what=sales is the stored sales lines as CSV."""
     try:
         what = request.args.get("what", "order")
-        if what not in ("order", "ordered"):
+        if what not in ("order", "ordered", "template", "sales"):
             raise _StockMgmtError("Unknown export")
-        with db.get_connection() as conn:
-            workbook, stem = _stock_export_workbook(conn, what)
+        if what == "sales":
+            with db.get_connection() as conn:
+                content = _stock_sales_csv(conn)
+            return send_file(content, mimetype="text/csv", as_attachment=True,
+                             download_name="sales-history-" + _today_ist_date().isoformat() + ".csv")
+        if what == "template":
+            workbook, stem = _stock_import_template(), "order-sheet-to-fill-in"
+        else:
+            with db.get_connection() as conn:
+                workbook, stem = _stock_export_workbook(conn, what)
         buffer = BytesIO()
         workbook.save(buffer)
         buffer.seek(0)
@@ -7071,6 +7255,39 @@ def _stock_note(value):
     return value.strip()
 
 
+STOCK_ADD_MANY_MAX = STOCK_MGMT_MAX_LINES       # a whole group, however many pages of it are shown
+
+
+def _stock_draft_add_many(body):
+    """{"items": [{"item_name", "qty"}]}: puts several designs on the order list at once. One that is already there keeps
+    the quantity and note the admin gave it. Every item is checked first; one bad item adds none."""
+    items = body.get("items")
+    if not isinstance(items, list) or not items or len(items) > STOCK_ADD_MANY_MAX:
+        raise _StockMgmtError(f"Choose from 1 to {STOCK_ADD_MANY_MAX} designs")
+    wanted = {}
+    for item in items:
+        name = item.get("item_name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name.strip() or len(name) > 300:
+            raise _StockMgmtError("Item name is missing")
+        qty = _stock_whole(item.get("qty"), 1, STOCK_MGMT_MAX_QTY)
+        if qty is None:
+            raise _StockMgmtError(f"Quantity must be a whole number from 1 to {STOCK_MGMT_MAX_QTY}")
+        wanted[_stock_item_key(name)] = (name.strip(), qty)
+    now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
+    added = 0
+    with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
+        if not all(_stock_item_is_known(conn, key) for key in wanted):
+            raise _StockMgmtError("That item is not in the catalogue")
+        catalogue = _stock_catalogue()["items"]
+        for key, (name, qty) in wanted.items():
+            state = conn.execute("SELECT item_name FROM stock_state WHERE item_key = ?", (key,)).fetchone()
+            canonical = catalogue[key][0] if key in catalogue else (state[0] if state else name)
+            added += conn.execute("INSERT OR IGNORE INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, ?, NULL, ?)",
+                                  (key, canonical, qty, now_text)).rowcount
+    _stock_mgmt_cache_clear()
+    return {"added": added, "already": len(wanted) - added}
+
+
 @app.route("/admin/stock_mgmt/draft", methods=["POST"])
 @admin_required
 def stock_mgmt_draft():
@@ -7078,6 +7295,8 @@ def stock_mgmt_draft():
     try:
         body = _stock_mgmt_json_body()
         action = body.get("action")
+        if action == "add_many":
+            return jsonify(dict({"ok": True}, **_stock_draft_add_many(body)))
         if action not in ("add", "update", "remove"):
             raise _StockMgmtError("Unknown action")
         name = body.get("item_name") if action == "add" else body.get("item_key")
@@ -7171,6 +7390,9 @@ def _stock_undo(conn):
             if line:
                 conn.execute("INSERT OR REPLACE INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, ?, ?, ?)",
                              (line[0], line[1], line[2], line[3], line[4]))
+    elif kind == "import":
+        conn.executemany("DELETE FROM restock_orders WHERE id = ? AND status = 'ordered'",     # received since: left alone
+                         [(order_id,) for order_id in action.get("order_ids", [])])
     elif kind in ("receive", "cancel"):
         conn.execute("UPDATE restock_orders SET status = 'ordered', received_at_utc = NULL, qty_received = NULL WHERE id = ?", (action["id"],))
     elif kind == "expected":
@@ -7225,6 +7447,126 @@ def stock_mgmt_orders():
         return _stock_mgmt_failure(exc)
 
 
+# ---- importing orders made outside the website, from an Excel file (order_import.py reads it)
+STOCK_IMPORT_MAX_BODY_BYTES = 2500000
+STOCK_IMPORT_MAX_SUGGESTED = 200             # names given suggestions per file; the search is the slow part
+
+
+def _stock_design_names(conn):
+    """{item_key: display name} of every design the site knows: the catalogue, then the stock, then the sales."""
+    names = {key: entry[0] for key, entry in _stock_catalogue()["items"].items()}
+    for query in ("SELECT item_key, item_name FROM stock_state",
+                  "SELECT item_key, MAX(item_name) FROM sales_lines GROUP BY item_key"):
+        for key, name in conn.execute(query):
+            names.setdefault(key, name or key)
+    return names
+
+
+def _stock_import_preview(conn, parsed):
+    """Adds to every line of the file the design it is linked to, suggestions when there is none, and the open orders
+    that design already has (so the same file is not imported twice by accident). Changes nothing."""
+    import order_import
+    names = _stock_design_names(conn)
+    finder = order_import.NameFinder(names)
+    open_orders = {}
+    for key, qty, ordered_at in conn.execute(
+            "SELECT item_key, qty_ordered, ordered_at_utc FROM restock_orders WHERE status = 'ordered' ORDER BY ordered_at_utc, id"):
+        moment = _parse_utc(ordered_at)
+        open_orders.setdefault(key, []).append({"qty": qty, "ordered_on": _ist_date(moment).isoformat() if moment else None})
+    lines, suggested = [], 0
+    for line in parsed["lines"]:
+        typed = _stock_item_key(line["name"])
+        key, match = finder.find(typed)
+        suggestions = []
+        if key is None and suggested < STOCK_IMPORT_MAX_SUGGESTED:
+            suggested += 1
+            suggestions = [{"item_key": other, "item_name": names[other]} for other in finder.suggest(typed)]
+        existing = open_orders.get(key or typed, [])
+        lines.append({"row": line["row"], "file_name": line["name"], "item_name": names[key] if key else line["name"], "match": match,
+                      "qty": line["qty"], "ordered_on": line["ordered_on"], "expected_date": line["expected_date"], "note": line["note"],
+                      "warnings": line["warnings"], "suggestions": suggestions, "open_orders": existing[:5],
+                      "already_there": any(o["qty"] == line["qty"] and o["ordered_on"] == line["ordered_on"] for o in existing)})
+    return {"sheet": parsed["sheet"], "columns": parsed["columns"], "lines": lines, "skipped": parsed["skipped"],
+            "skipped_count": parsed["skipped_count"]}
+
+
+def _stock_import_lines(body):
+    """The lines the admin confirmed, validated. Raises _StockMgmtError; nothing is saved unless every line is good."""
+    import order_import
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not lines or len(lines) > order_import.MAX_ORDERS:
+        raise _StockMgmtError("Choose the orders to import")
+    today = _today_ist_date().isoformat()
+    clean = []
+    for line in lines:
+        name = line.get("item_name") if isinstance(line, dict) else None
+        if not isinstance(name, str) or not name.strip() or len(name) > order_import.MAX_NAME:
+            raise _StockMgmtError("An item name is missing or too long")
+        qty = _stock_whole(line.get("qty"), 1, STOCK_MGMT_MAX_QTY)
+        if qty is None:
+            raise _StockMgmtError(f"Quantity must be a whole number from 1 to {STOCK_MGMT_MAX_QTY}")
+        ordered_on = _stock_date_text(line.get("ordered_on"), allow_empty=True) or today
+        if ordered_on > today:
+            raise _StockMgmtError("An order date cannot be in the future")
+        clean.append((" ".join(name.split()), qty, ordered_on, _stock_date_text(line.get("expected_date"), allow_empty=True),
+                      _stock_note(line.get("note")) or None))
+    return clean
+
+
+def _stock_import_save(conn, lines):
+    names = _stock_design_names(conn)
+    now = _stock_now_utc()
+    today = _today_ist_date().isoformat()
+    order_ids = []
+    for name, qty, ordered_on, expected, note in lines:
+        key = _stock_item_key(name)
+        # an earlier day is stored as its noon in India; today keeps the real time
+        ordered_at = now.strftime("%Y-%m-%dT%H:%M:%S") if ordered_on == today else ordered_on + "T06:30:00"
+        cursor = conn.execute(
+            "INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc, expected_date, status, note) "
+            "VALUES (?, ?, ?, ?, ?, 'ordered', ?)", (key, names.get(key, name), qty, ordered_at, expected, note))
+        order_ids.append(cursor.lastrowid)
+    _stock_set_last_action(conn, {"type": "import", "order_ids": order_ids})
+    return {"imported": len(order_ids)}
+
+
+@app.route("/admin/stock_mgmt/import", methods=["POST"])
+@admin_required
+def stock_mgmt_import():
+    """Orders made outside the website. {"action": "preview", "file": <the .xlsx as base64>} reads the file and changes
+    nothing; {"action": "save", "lines": [...]} stores the lines the admin confirmed. JSON only, like every other change."""
+    try:
+        if (request.content_length or 0) > STOCK_IMPORT_MAX_BODY_BYTES:
+            raise _StockMgmtError("The file is too big. An order sheet should be under 1.5 MB.", 413)
+        body = _stock_mgmt_json_body()
+        action = body.get("action")
+        if action == "preview":
+            import base64
+            import order_import
+            content = body.get("file")
+            try:
+                data = base64.b64decode(content, validate=True) if isinstance(content, str) else b""
+            except ValueError:
+                data = b""
+            if not data:
+                raise _StockMgmtError("Choose an Excel file")
+            try:
+                parsed = order_import.read_orders(data, _today_ist_date())
+            except order_import.ImportProblem as problem:
+                raise _StockMgmtError(str(problem))
+            with db.get_connection() as conn:
+                return jsonify(_stock_import_preview(conn, parsed))
+        if action == "save":
+            lines = _stock_import_lines(body)
+            with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
+                result = _stock_import_save(conn, lines)
+            _stock_mgmt_cache_clear()
+            return jsonify(dict({"ok": True}, **result))
+        raise _StockMgmtError("Unknown action")
+    except Exception as exc:
+        return _stock_mgmt_failure(exc)
+
+
 # ============================================================
 # SALES INTAKE (Stock Management v2)
 # ============================================================
@@ -7235,7 +7577,7 @@ SALES_MAX_BODY_BYTES = 3 * 1024 * 1024
 SALES_MAX_LINES = 30000
 SALES_MAX_RANGE_DAYS = 400
 SALES_MAX_QTY = 1000000
-SALES_RETENTION_DAYS = 800
+SALES_RETENTION_DAYS = 1900           # about five years, so that previous years can be compared once they are loaded
 SALES_DB_TIMEOUT_SECONDS = 5
 SALES_LOCK_TIMEOUT_SECONDS = 5
 SALES_GUARD_EMPTY_MIN_STORED = 50          # an empty push over this many stored lines in its range is refused

@@ -395,7 +395,7 @@ class ThinCars(V2Base):
 
 class Settings(V2Base):
     def test_defaults(self):
-        self.assertEqual(self.get("sold")["settings"], {"keep_max": 3, "min_sold": 1, "window_days": 90, "last_piece_min_sold": 2,
+        self.assertEqual(self.get("sold")["settings"], {"keep_max": 3, "first_min_sold": 3, "min_sold": 1, "window_days": 90, "last_piece_min_sold": 2,
                                                        "thin_ratio_percent": 50, "thin_min_designs": 4, "show_last_piece": 1,
                                                        "include_admin": 1})
 
@@ -628,7 +628,7 @@ class Speed(V2Base):
             conn.executemany("INSERT INTO user_activity (user_id, at_utc, action, detail) VALUES (1, '2026-03-10T05:00:00', 'view_car', ?)", [(c,) for c in cars[:300]])
         self.app_module.get_data_versions()          # the feeder-file check every page shares, done once per push: not part of this tab's cost
         timings = []
-        for label, params in (("sold", {"section": "sold"}), ("last", {"section": "last"}), ("thin", {"section": "thin"}),
+        for label, params in (("first", {"section": "first"}), ("sold", {"section": "sold"}), ("last", {"section": "last"}), ("thin", {"section": "thin"}),
                               ("thin car items", {"section": "thin", "block": "car_items", "car": "PCAR001"})):
             elapsed = 9.0
             for _attempt in range(3):                    # every attempt starts with an empty cache; the best one is the cost, the rest is machine noise

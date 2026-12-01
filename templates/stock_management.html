@@ -92,6 +92,7 @@
         .bin .car span { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
         .item { padding: 12px 14px; border-top: 1px solid var(--border); }
         .item.dim { opacity: 0.7; }
+        .bin > .item:first-child { border-top: 0; }
         .item .name { font-weight: 700; font-size: 15px; overflow-wrap: anywhere; }
         .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
         .chip { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #eef4ff; color: var(--accent-dark); }
@@ -129,7 +130,15 @@
             .page { padding: 12px 12px 32px; }
             .topbar { position: sticky; top: 0; margin: -12px -12px 12px; border-radius: 0; border-left: 0; border-right: 0; }
             .panel { padding: 14px; }
-            .tabs button { flex: 1 1 calc(50% - 8px); justify-content: center; }
+            .role-indicator, .intro .muted { display: none; }
+            .topbar-left, .topbar-right { gap: 6px; }
+            .topbar { gap: 6px; padding: 8px 10px; }
+            .topbar .link-button, .topbar button { padding: 0 10px; font-size: 13px; }
+            .intro { padding: 10px 14px; }
+            .intro h1 { margin: 0; font-size: 19px; }
+            .tabs button { flex: 1 1 calc(50% - 8px); justify-content: center; padding: 8px 6px; font-size: 13px; gap: 6px; }
+            .tiles { grid-template-columns: 1fr 1fr; }
+            .tile.lead { grid-column: 1 / -1; }
             #msg { top: 62px; }
         }
         @media print { .no-print { display: none !important; } #printSheet { display: block !important; color: #000; background: #fff; font-size: 14pt; white-space: pre-wrap; } body { background: #fff; } }
@@ -148,7 +157,7 @@
             <a href="/logout" class="link-button" title="Sign out of your account">Logout</a>
         </div>
     </div>
-    <div class="panel no-print">
+    <div class="panel intro no-print">
         <h1>Stock management</h1>
         <p class="muted" style="margin:0;">See what needs restocking, build an order list, and follow your orders. Works from the sales the shop sends from Tally and the stock changes this site has recorded.</p>
     </div>
@@ -165,7 +174,8 @@
         <summary>Sales data</summary>
         <div style="padding:0 14px 14px">
             <div id="salesBody" class="muted">No sales data received yet.</div>
-            <div class="actions"><button type="button" id="salesReset" class="secondary" style="display:none" title="Forget which Tally company the sales data belongs to. The data stays; the next sales push sets a new company.">Reset company pin</button></div>
+            <div class="actions"><a class="link-button" id="salesDownload" href="/admin/stock_mgmt/export?what=sales" style="display:none" title="Every sales line the site has, as a spreadsheet file (CSV): day, sale or return, item and quantity. No accounts, passwords, customers or prices.">Download sales history</a>
+                <button type="button" id="salesReset" class="secondary" style="display:none" title="Forget which Tally company the sales data belongs to. The data stays; the next sales push sets a new company.">Reset company pin</button></div>
         </div>
     </details>
     <div id="printSheet"></div>
@@ -176,7 +186,7 @@
     var BASE = "/admin/stock_mgmt";
     var tabNames = ["needs", "order", "ordered", "slow"];
     var current = "needs";
-    var ui = { needs: { view: "sold", q: "", cars: 30, thinPages: 1 }, slow: { days: 60, q: "", page: 1 }, ordered: { page: 1 }, open: {} };
+    var ui = { needs: { view: "", q: "", cars: 30, thinPages: 1, firstPages: 1 }, slow: { days: 60, q: "", page: 1, sort: "waiting", twoPlus: false }, ordered: { page: 1, preview: null, fileName: "", busy: false }, open: {} };
     var panel = document.getElementById("panel");
     var banner = document.getElementById("banner");
     var toast = document.getElementById("msg");
@@ -237,8 +247,8 @@
     }
     async function refreshCounts() {
         try {
-            var parts = await Promise.all([getData({ tab: "needs", section: "sold" }), getData({ tab: "order" }), getData({ tab: "ordered" })]);
-            setCount("needs", parts[0].totals.sold, parts[0].totals.sold > 0);
+            var parts = await Promise.all([getData({ tab: "needs", section: "first" }), getData({ tab: "order" }), getData({ tab: "ordered" })]);
+            setCount("needs", parts[0].totals.first, parts[0].totals.first > 0);
             orderCount = parts[1].total_items;
             setCount("order", orderCount, false);
             var late = parts[2].open.filter(function (o) { return o.overdue; }).length;
@@ -272,7 +282,7 @@
         return { box: box, input: input };
     }
     function itemActions(row) {
-        var qty = stepper(row.suggested_qty, "Quantity to order", "Suggested from recent sales: enough for the 'order cover' days in Settings. Change it if you like.");
+        var qty = stepper(row.suggested_qty, "Quantity to order", "Suggested: up to the usual stock level (the last restock, or about a month of sales) within the most you keep, less what is in stock now. Change it if you like.");
         var primary = el("button", { type: "button", class: row.on_order_list ? "secondary" : "", text: row.on_order_list ? "✓ On list - update" : "Add to order list",
             title: row.on_order_list ? "Already on your order list. Tap to save a changed quantity." : "Put this item on your order list with this quantity" });
         var remove = el("button", { type: "button", class: "btn-delete", text: "Remove from list", title: "Take this item off your order list", style: row.on_order_list ? "" : "display:none" });
@@ -304,16 +314,79 @@
 
     // ---------------- needs restocking: sold-out designs, last pieces, cars running thin
     function soldText(row) { return "sold " + row.sold + " in the last " + row.window_days + " days"; }
+    // What happened before to designs with the same recent sales: a share of a group, never a promise about this design.
+    function againText(percent) {
+        var inTen = Math.round(percent / 10);
+        return (inTen < 1 ? "under 1" : inTen > 9 ? "over 9" : "about " + inTen) + " in 10";
+    }
+    function againChip(row) {
+        if (row.sold_90 >= 3 && !row.repeat_90) {
+            return chip("all sold on one day", "plain", "Everything it sold in the last 90 days went on a single day, such as one big order. That says little about whether it will keep selling.");
+        }
+        if (row.again_percent === null || row.again_percent === undefined) { return null; }
+        return chip(againText(row.again_percent) + " like this sold within 30 days", row.again_percent >= 40 ? "good" : "plain",
+            "In your own sales history, " + againText(row.again_percent) + " designs that had sold about this much in 90 days sold again within the next 30 days. It describes the group, not a promise about this design.");
+    }
+    function lastYearChip(row) {
+        return row.last_year >= 2 ? chip("sold " + row.last_year + " around this time last year", "", "Units sold in the 30 days starting one year ago today. A fact from your sales, not a forecast.") : null;
+    }
+    function monthlyChip(row) {
+        var monthly = Math.round(row.sold_90 / 3);
+        return row.sold_90 >= 9 && row.repeat_90 ? chip("about " + monthly + " a month", "warn", "A third of what it sold in the last 90 days. If this is more than you keep, consider keeping more of it.") : null;
+    }
+    function firstRow(row) {
+        var chips = [row.in_stock > 0 ? chip("only 1 left", "warn", "One piece is left in stock") : chip("none left", "bad", "Not in stock now"),
+            chip("sold " + row.sold + " in 90 days", "", "Units sold minus units returned in the last 90 days"), monthlyChip(row), lastYearChip(row),
+            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, orderChip(row.open_order)];
+        return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }),
+            el("div", { class: "meta", text: row.car }), el("div", { class: "chips" }, chips), itemActions(row)]);
+    }
     function soldRow(row) {
         var chips = [row.sold_out_since ? chip("sold out since " + when(row.sold_out_since), "bad", "The day this site saw the design reach zero in stock") : chip("sold out", "bad", "Not in stock now"),
             row.sold > 0 ? chip(soldText(row), "plain", "Units sold minus units returned in this period, from the shop's sales") : chip("went to zero recently", "plain", "No sales are recorded for it yet, but its stock dropped to zero recently"),
-            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, orderChip(row.open_order)];
+            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, againChip(row), lastYearChip(row), orderChip(row.open_order)];
         return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }), el("div", { class: "chips" }, chips), itemActions(row)]);
     }
     function lastRow(row) {
         var chips = [chip("only 1 left", "warn", "One piece is left in stock"), chip(soldText(row), "plain", "Units sold minus units returned in this period, from the shop's sales"),
-            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, orderChip(row.open_order)];
+            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, againChip(row), orderChip(row.open_order)];
         return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }), el("div", { class: "chips" }, chips), itemActions(row)]);
+    }
+    // Order first is shown in groups by recent sales, each saying once what happened to designs like these before.
+    var FIRST_GROUPS = [{ low: 10, title: "Sold 10 or more in 90 days", label: "10 or more" }, { low: 5, title: "Sold 5 to 9 in 90 days", label: "5 to 9" },
+        { low: 3, title: "Sold 3 or 4 in 90 days", label: "3 or 4" }, { low: 1, title: "Sold 2 in 90 days", label: "2" }];
+    function firstGroups(rows) {
+        var groups = FIRST_GROUPS.map(function (g) { return { title: g.title, label: g.label, rows: [] }; });
+        var ordered = { title: "Already ordered", label: null, rows: [] };
+        rows.forEach(function (row) {
+            if (row.open_order) { ordered.rows.push(row); return; }
+            for (var i = 0; i < FIRST_GROUPS.length; i++) { if (row.sold >= FIRST_GROUPS[i].low) { groups[i].rows.push(row); return; } }
+        });
+        return groups.concat([ordered]).filter(function (g) { return g.rows.length; });
+    }
+    function addGroupButton(group) {
+        var waiting = group.rows.filter(function (row) { return !row.on_order_list; });
+        if (!group.label) { return null; }
+        if (!waiting.length) { return el("div", { class: "meta", text: "All of these are on your order list." }); }
+        var button = el("button", { type: "button", class: "secondary addgroup", text: "Add " + (waiting.length === 1 ? "this design" : "these " + waiting.length) + " to the order list",
+            title: "Puts them on your order list with the suggested quantities. You can change or remove any of them there." });
+        button.addEventListener("click", async function () {
+            if (!window.confirm("Add " + waiting.length + (waiting.length === 1 ? " design" : " designs") + " to the order list with the suggested quantities?")) { return; }
+            button.disabled = true;
+            var result = await send("/draft", { action: "add_many", items: waiting.map(function (row) { return { item_name: row.item_name, qty: row.suggested_qty }; }) });
+            if (!result.ok) { button.disabled = false; say(result.data.error || "Could not add.", true); return; }
+            await load();
+            say(result.data.added + (result.data.added === 1 ? " design" : " designs") + " added to the order list. Check the quantities on the Order list tab.");
+        });
+        return button;
+    }
+    function firstSection(group, learned) {
+        var share = learned && group.label ? learned.groups.filter(function (g) { return g.label === group.label && g.percent !== null; })[0] : null;
+        return el("div", { class: "firstgroup" }, [
+            el("div", { class: "heading" }, [group.title, el("small", { text: group.rows.length + (group.rows.length === 1 ? " design" : " designs") })]),
+            share ? el("p", { class: "meta groupshare", style: "margin:0 0 8px", text: "In your past sales, " + againText(share.percent) + " designs like these sold again within " + learned.days + " days." }) : null,
+            el("div", { style: "margin-bottom:8px" }, [addGroupButton(group)]),
+            el("div", { class: "bin" }, group.rows.map(firstRow))]);
     }
     function groupsOf(rows) {
         var groups = [], index = {};
@@ -327,8 +400,10 @@
         var id = view + "|" + group.car;
         var isOpen = ui.open[id] === true;      // every car starts closed
         var count = group.rows.length;
-        var line = view === "last" ? count + (count === 1 ? " design down to its last piece" : " designs down to their last piece")
-                                   : count + (count === 1 ? " design sold out" : " designs sold out");
+        var units = group.rows.reduce(function (n, row) { return n + row.sold; }, 0);
+        var line = (view === "last" ? count + (count === 1 ? " design down to its last piece" : " designs down to their last piece")
+                                    : count + (count === 1 ? " design sold out" : " designs sold out"))
+            + (units ? " \u00b7 " + units + " sold in " + group.rows[0].window_days + " days" : "");
         var details = el("details", { class: "bin", title: "Tap to show or hide the designs for this car" }, [
             el("summary", {}, [el("span", { class: "caret" }), el("div", { class: "car" }, [el("b", { text: group.car }), el("span", { text: line })]),
                 el("span", { class: "pill " + (view === "last" ? "warn" : "bad"), text: String(count), title: count + " designs for this car" })]),
@@ -371,14 +446,19 @@
             } catch (error) { say(error.message, true); }
         });
         var chips = [chip(car.in_stock + " of " + car.active + " designs in stock", "bad", "Designs of this car that are in stock now, out of the designs that are alive: in stock now or sold in the last year"),
+            car.missing_sold_90 ? chip("missing designs sold " + car.missing_sold_90 + " in 90 days", "warn", "Units the designs that are not in stock now sold in the last 90 days") : null,
             car.opens ? chip("opened " + car.opens + (car.opens === 1 ? " time" : " times") + " in 30 days", "plain", "How often this car was opened by dealers in the last 30 days") : null];
         return el("div", { class: "bin" }, [el("div", { class: "item" }, [el("div", { class: "name", text: car.car_name }), el("div", { class: "chips" }, chips),
             el("div", { class: "actions" }, [button]), detail])]);
     }
-    var SECTION_ORDER = ["sold", "last", "thin"];
+    var SECTION_ORDER = ["first", "sold", "last", "thin"];
     async function renderNeeds() {
         var s = ui.needs;
+        var opening = !s.view;
+        if (opening) { s.view = "first"; }
         var first = await getData({ tab: "needs", section: s.view, q: s.q });
+        // with nothing to put first (a short history, or nothing urgent) the page opens on Sold out, as it used to
+        if (opening && !first.totals.first) { s.view = "sold"; first = await getData({ tab: "needs", section: "sold", q: s.q }); }
         if (s.view === "last" && !first.settings.show_last_piece) { s.view = "sold"; first = await getData({ tab: "needs", section: "sold", q: s.q }); }
         orderCount = (await getData({ tab: "order" })).total_items;
         // A search goes to the list that has results: typing a car while on Sold out jumps to Cars running thin when that is
@@ -393,18 +473,19 @@
         }
         var totals = first.totals, settings = first.settings;
         setBanner({ banner: first.banner.text, stock_days: first.banner.calm ? 99 : 0 });
-        var names = { sold: "Sold out", last: "Last piece", thin: "Cars running thin" };
+        var names = { first: "Order first", sold: "Sold out", last: "Last piece", thin: "Cars running thin" };
         var tile = function (key, big, label, hint, kind) {
-            return el("button", { type: "button", class: "tile " + (kind || ""), "aria-pressed": s.view === key ? "true" : "false", title: hint, onclick: function () {
+            return el("button", { type: "button", class: "tile " + (key === "first" ? "lead " : "") + (kind || ""), "aria-pressed": s.view === key ? "true" : "false", title: hint, onclick: function () {
                 if (key === "order") { select("order"); return; }
-                s.view = key; s.cars = CARS_FIRST; s.thinPages = 1; load(); } }, [el("b", { text: String(big) }), el("span", { text: label })]);
+                s.view = key; s.cars = CARS_FIRST; s.thinPages = 1; s.firstPages = 1; load(); } }, [el("b", { text: String(big) }), el("span", { text: label })]);
         };
-        var tileList = [tile("sold", totals.sold, "Sold out", "Designs that are not in stock now but sold in the last " + settings.window_days + " days, best sellers first. Tap to show them.", totals.sold ? "urgent" : "")];
+        var tileList = [tile("first", totals.first, "Order first", "Designs that sold at least " + settings.first_min_sold + " in the last 90 days, on different days, and have 1 or none left. Tap to show them.", totals.first ? "urgent" : ""),
+            tile("sold", totals.sold, "Sold out", "Designs that are not in stock now but sold in the last " + settings.window_days + " days, grouped by car. Tap to show them.", totals.sold ? "soon" : "")];
         if (settings.show_last_piece) { tileList.push(tile("last", totals.last, "Last piece", "Designs with only one piece left that sell often. Tap to show them.", totals.last ? "soon" : "")); }
         tileList.push(tile("thin", totals.thin, "Cars running thin", "Cars where only a small share of their designs is in stock. Tap to show them.", totals.thin ? "soon" : ""));
         tileList.push(tile("order", orderCount, "On order list", "Designs you have already picked to order. Tap to open the order list.", ""));
         var tiles = el("div", { class: "tiles" }, tileList);
-        var search = searchBox(s.q, function (value) { s.q = value; s.cars = CARS_FIRST; s.thinPages = 1; s.pickView = true; load(); }, "Search a design or car",
+        var search = searchBox(s.q, function (value) { s.q = value; s.cars = CARS_FIRST; s.thinPages = 1; s.firstPages = 1; s.pickView = true; load(); }, "Search a design or car",
             "Type part of a design name or a car, then press Search. If nothing matches here, it jumps to the list that has matches.");
         var list = el("div", {});
         if (first.history_note) {
@@ -421,6 +502,13 @@
             if (!rows.length) { list.appendChild(emptyState(s.q ? "No match in Cars running thin" : "No car is running thin", s.q ? "Try a shorter search." : "Every car has a healthy share of its designs in stock.")); }
             rows.forEach(function (car) { list.appendChild(thinCard(car)); });
             if (last.more) { moreButton2 = el("button", { type: "button", class: "secondary", style: "width:100%;margin-top:6px", text: "Show more cars", title: "Add the next 100 cars to the list", onclick: function () { s.thinPages += 1; load(); } }); }
+        } else if (s.view === "first") {
+            var urgent = first.rows.slice(), urgentPage = 1, urgentLast = first;
+            while (urgentPage < s.firstPages && urgentLast.more) { urgentPage += 1; urgentLast = await getData({ tab: "needs", section: "first", q: s.q, page: urgentPage }); urgent = urgent.concat(urgentLast.rows); }
+            list.appendChild(el("p", { class: "meta", id: "firstWhy", style: "margin:0 0 10px", text: "Sold " + settings.first_min_sold + " or more in the last 90 days, on at least 2 different days, with 1 or none left. Best sellers first; ones you have already ordered are at the end." }));
+            if (!urgent.length) { list.appendChild(emptyState(s.q ? "No match in Order first" : "Nothing needs ordering first", s.q ? "Try a shorter search, or tap another card above." : "No design that sells repeatedly is down to its last piece or sold out.")); }
+            else { firstGroups(urgent).forEach(function (group) { list.appendChild(firstSection(group, first.sell_again)); }); }
+            if (urgentLast.more) { moreButton2 = el("button", { type: "button", class: "secondary", style: "width:100%;margin-top:6px", text: "Show more designs (" + (urgentLast.total - urgent.length) + " more)", title: "Add the next 100 designs to the list", onclick: function () { s.firstPages += 1; load(); } }); }
         } else {
             var data = await loadCars({ tab: "needs", section: s.view, q: s.q }, first, s.cars);
             if (!data.groups.length) {
@@ -448,8 +536,9 @@
         fields.window_days.value = String(settings.window_days);
         fields.show_last_piece = el("input", { type: "checkbox", title: "Show the Last piece list" });
         fields.show_last_piece.checked = !!settings.show_last_piece;
-        var settingsBox = el("details", { class: "settings", style: "margin:0 0 14px", title: "How the three lists decide what to show" }, [el("summary", { text: "Settings" }), el("div", { class: "fields" }, [
-            numberField("keep_max", "Most pieces you keep of a design", 1, 10, "Suggested order quantities never go above this."),
+        var settingsBox = el("details", { class: "settings", style: "margin:0 0 14px", title: "How the lists decide what to show" }, [el("summary", { text: "Settings" }), el("div", { class: "fields" }, [
+            numberField("keep_max", "Most pieces you keep of a design", 1, 10, "Suggested orders never take a design above this."),
+            numberField("first_min_sold", "Order first: sold at least (last 90 days)", 2, 50, "Raise it for a shorter Order first list, lower it for a longer one."),
             numberField("min_sold", "Sold at least (to be listed)", 1, 50, "A sold-out design is listed only if it sold at least this many in the period."),
             el("label", { title: fields.window_days.title }, ["Count sales over", fields.window_days]),
             numberField("last_piece_min_sold", "Last piece: sold at least (last 180 days)", 1, 50, "A design with one piece left is listed if it sold at least this many in the last 180 days."),
@@ -458,15 +547,21 @@
             el("label", { class: "inline", title: fields.show_last_piece.title }, [fields.show_last_piece, "Show Last piece"])]),
             el("div", { class: "actions", style: "margin:0 0 12px" }, [el("button", { type: "button", text: "Save settings", title: "Save these settings on the site", onclick: async function () {
                 var body = {};
-                ["keep_max", "min_sold", "last_piece_min_sold", "thin_ratio_percent", "thin_min_designs"].forEach(function (k) { body[k] = parseInt(fields[k].value, 10); });
+                ["keep_max", "first_min_sold", "min_sold", "last_piece_min_sold", "thin_ratio_percent", "thin_min_designs"].forEach(function (k) { body[k] = parseInt(fields[k].value, 10); });
                 body.window_days = parseInt(fields.window_days.value, 10);
                 body.show_last_piece = fields.show_last_piece.checked ? 1 : 0;
                 var result = await send("/settings", body);
                 if (result.ok) { say("Settings saved."); load(); } else { say(result.data.error || "Could not save.", true); }
             } })])]);
-        panel.replaceChildren.apply(panel, [settingsBox,
-            note("How to read this page", "Sold out lists designs that are not in stock but sold recently, best sellers first, under their car. Last piece lists designs with one piece left that keep selling. Cars running thin lists cars where only a small share of their designs is in stock, the cars dealers open most first. Suggested quantities never go above the most pieces you keep. Nothing is sent to anyone until you copy the order list yourself."),
-            tiles, el("div", { class: "tools" }, [search]), list, moreButton2,
+        var how = "Order first is the short list: designs that keep selling and have 1 or none left. Sold out lists every design that is not in stock but sold recently, under its car. Last piece lists designs with one piece left that keep selling. Cars running thin lists cars where only a small share of their designs is in stock: the cars dealers open most first, then those whose missing designs sold most. A suggested order never takes a design above the most pieces you keep. Nothing is sent to anyone until you copy the order list yourself.";
+        var learned = first.sell_again;
+        var againNote = learned ? el("details", { class: "note", id: "againNote", title: "Where the 'sold again' figures come from" }, [el("summary", { text: "What \u201csold again\u201d means" }),
+            el("p", { text: "Worked out from your own sales. On " + learned.dates + " past dates, a week apart, designs were grouped by what they had sold in the " + learned.past_days + " days before, and checked for a sale in the " + learned.days + " days after. The share that sold again:" }),
+            el("p", { text: learned.groups.filter(function (g) { return g.percent !== null; }).map(function (g) { return "sold " + g.label + ": " + againText(g.percent); }).join("  \u00b7  ") + "." }),
+            el("p", { text: "It is a guide to which designs keep selling, not a promise. It does not know whether a design was in stock on those dates (one that had nothing to sell counts as not sold again), nor about seasons or one-off orders." })])
+            : el("p", { class: "meta", id: "againNote", style: "margin:0 0 14px", text: "\u201cSold again\u201d figures appear once the sales history is long enough (about five months)." });
+        panel.replaceChildren.apply(panel, [settingsBox, note("How to read this page", how), tiles, el("div", { class: "tools" }, [search]), list, moreButton2,
+            el("div", { style: "margin-top:14px" }, [againNote]),
             el("p", { class: "fineprint", text: "Based on the sales the shop has sent from Tally and on the stock changes this site has seen. It cannot know about seasons, one-off orders, or items sold without being recorded. Always check before you order." })].filter(Boolean));
     }
 
@@ -517,7 +612,7 @@
             el("button", { type: "button", class: "secondary", text: "Download Excel", disabled: !data.total_items, title: "Download this order list as an Excel file, with the quantities and notes shown here", onclick: function () { window.location.href = BASE + "/export?what=order"; } }),
             el("button", { type: "button", class: "secondary", text: "Undo", disabled: !data.can_undo, title: "Undo your last order action (placing, receiving, cancelling or changing a date)", onclick: undo })]));
         if (!data.total_items) {
-            parts.push(emptyState("Your order list is empty", "Add items from the Restock tab."));
+            parts.push(emptyState("Your order list is empty", "Add designs from the Needs restocking tab."));
         } else {
             parts.push(el("div", { class: "bar" }, [el("label", { class: "inline", title: expected.title }, ["Expected date (optional) ", expected]),
                 el("div", { class: "grow" }),
@@ -556,14 +651,129 @@
         panel.replaceChildren.apply(panel, parts);
     }
 
+    // ---------------- orders made outside the website, from an Excel file: read, check, then save
+    var IMPORT_MAX_BYTES = 1500000;
+    function readAsBase64(file) {
+        return new Promise(function (resolve, reject) {
+            var reader = new FileReader();
+            reader.onload = function () { var url = String(reader.result); resolve(url.slice(url.indexOf(",") + 1)); };
+            reader.onerror = function () { reject(new Error("Could not read that file.")); };
+            reader.readAsDataURL(file);
+        });
+    }
+    async function chooseOrderFile(file) {
+        if (!file || ui.ordered.busy) { return; }
+        if (file.size > IMPORT_MAX_BYTES) { say("The file is too big. An order sheet should be under 1.5 MB.", true); return; }
+        ui.ordered.busy = true;
+        say("Reading " + file.name + "…");
+        try {
+            var result = await send("/import", { action: "preview", file: await readAsBase64(file) });
+            if (!result.ok) { say(result.data.error || "Could not read that file.", true); return; }
+            // what will be saved for each line: a design the site already has an identical open order for starts unticked
+            result.data.lines.forEach(function (line) { line.pick = !line.open_orders.length; line.use = line.item_name; line.count = line.qty; });
+            quiet();
+            ui.ordered.preview = result.data;
+            ui.ordered.fileName = file.name;
+            panel.replaceChildren();
+            window.scrollTo(0, 0);
+            await load();
+        } catch (error) {
+            say(error.message || "Could not read that file.", true);
+        } finally {
+            ui.ordered.busy = false;
+        }
+    }
+    function importControls() {
+        var input = el("input", { type: "file", accept: ".xlsx", id: "orderFile", style: "display:none", "aria-label": "Excel file of orders" });
+        input.addEventListener("change", function () { chooseOrderFile(input.files[0]); input.value = ""; });
+        return el("div", { class: "bar" }, [
+            el("div", { class: "grow meta", text: "Ordered something without this page? Import it so it is followed here too." }),
+            el("button", { type: "button", id: "importBtn", text: "Import from Excel", title: "Choose an .xlsx file with an Item column and a Quantity column. You check it before anything is saved.", onclick: function () { input.click(); } }),
+            el("button", { type: "button", class: "secondary", text: "Blank sheet", title: "Download an empty Excel sheet with the right headings, to type your orders into", onclick: function () { window.location.href = BASE + "/export?what=template"; } }),
+            input]);
+    }
+    function importLine(line, onChange) {
+        var tick = el("input", { type: "checkbox", "aria-label": "Import " + line.file_name, title: "Tick to import this line" });
+        tick.checked = line.pick;
+        tick.addEventListener("change", function () { line.pick = tick.checked; onChange(); });
+        var qty = stepper(line.count, "Quantity ordered", "How many you ordered");
+        qty.input.addEventListener("change", function () { line.count = parseInt(qty.input.value, 10); });
+        var chips = [];
+        if (line.match === "exact") { chips.push(chip("matches your stock", "good", "The website knows this design")); }
+        if (line.match === "close") { chips.push(chip("matched, ignoring spaces and punctuation", "warn", "The file says: " + line.file_name)); }
+        if (line.match === "none") { chips.push(chip("name not recognised", "bad", "No design on the website has this name. Pick it from the list below if it is there; a name kept as written is not marked received by itself.")); }
+        chips.push(chip("ordered " + when(line.ordered_on), "plain", "Order date"));
+        if (line.expected_date) { chips.push(chip("expected " + when(line.expected_date), "plain", "Expected date")); }
+        if (line.already_there) { chips.push(chip("looks already imported", "bad", "There is an open order for this design with the same quantity and date")); }
+        else if (line.open_orders.length) { chips.push(chip("already has an open order", "warn", line.open_orders.map(function (o) { return o.qty + " ordered " + when(o.ordered_on); }).join(", "))); }
+        var body = [el("div", { style: "display:flex;gap:12px;align-items:flex-start" }, [tick, el("div", { class: "name", text: line.item_name })]),
+            line.match === "close" ? el("div", { class: "meta", text: "In the file: " + line.file_name }) : null,
+            el("div", { class: "chips" }, chips)];
+        if (line.match === "none") {
+            var choose = el("select", { class: "wide", style: "width:100%;margin-top:8px", "aria-label": "Which design is this", title: "Pick the design only if it is truly the same one: designs often differ by a single colour code" },
+                [el("option", { value: line.file_name, text: "Keep as written" })].concat(
+                    line.suggestions.map(function (s) { return el("option", { value: s.item_name, text: "It is: " + s.item_name }); })));
+            choose.value = line.use;
+            choose.addEventListener("change", function () { line.use = choose.value; });
+            body.push(choose);
+            body.push(el("div", { class: "meta", text: (line.suggestions.length ? "If it is one of the designs in the list, pick it: check the colour codes. " : "") + "A name kept as written is not marked received by itself." }));
+        }
+        if (line.note) { body.push(el("div", { class: "meta", text: "Note: " + line.note })); }
+        line.warnings.forEach(function (warning) { body.push(el("div", { class: "meta", text: "Row " + line.row + ": " + warning + "." })); });
+        body.push(el("div", { class: "actions" }, [qty.box]));
+        return el("div", { class: "item importline" }, body);
+    }
+    function renderImport() {
+        var preview = ui.ordered.preview, lines = preview.lines;
+        var unknown = lines.filter(function (l) { return l.match === "none"; }).length;
+        var existing = lines.filter(function (l) { return l.open_orders.length; }).length;
+        var save = el("button", { type: "button", id: "importSave", title: "Add the ticked lines to your open orders" });
+        function count() {
+            var chosen = lines.filter(function (l) { return l.pick; }).length;
+            save.textContent = "Import " + chosen + (chosen === 1 ? " order" : " orders");
+            save.disabled = !chosen;
+        }
+        function cancel() { ui.ordered.preview = null; panel.replaceChildren(); load(); }
+        save.addEventListener("click", async function () {
+            var chosen = lines.filter(function (l) { return l.pick; }).map(function (l) {
+                return { item_name: l.use, qty: l.count, ordered_on: l.ordered_on, expected_date: l.expected_date, note: l.note || null }; });
+            save.disabled = true;
+            var result = await send("/import", { action: "save", lines: chosen });
+            if (!result.ok) { save.disabled = false; say(result.data.error || "Could not import.", true); return; }
+            ui.ordered.preview = null;
+            ui.ordered.page = 1;
+            panel.replaceChildren();
+            await load();
+            say(result.data.imported + (result.data.imported === 1 ? " order" : " orders") + " imported. Undo takes them all back.");
+        });
+        count();
+        var summary = lines.length + (lines.length === 1 ? " order line" : " order lines") + " found in " + ui.ordered.fileName + " (sheet " + preview.sheet + ")."
+            + (unknown ? " " + unknown + " with a name not recognised." : "")
+            + (existing ? " " + existing + " already with an open order, left unticked." : "");
+        var parts = [el("div", { class: "heading", style: "margin-top:0" }, ["Check before importing"]),
+            el("p", { class: "meta", id: "importSummary", text: summary + " Nothing is saved yet." }),
+            el("p", { class: "meta", text: "An order is marked received by itself the next time the stock of that design goes up. If some of these have already arrived, untick them." })];
+        if (preview.skipped_count) {
+            parts.push(el("details", { class: "note", id: "importSkipped", title: "Rows that cannot be imported" }, [
+                el("summary", { text: preview.skipped_count + (preview.skipped_count === 1 ? " row was left out" : " rows were left out") }),
+                el("p", { text: preview.skipped.map(function (s) { return "Row " + s.row + ": " + s.why; }).join(" \u00b7 ") })]));
+        }
+        parts.push(el("div", { class: "bin" }, lines.map(function (line) { return importLine(line, count); })));
+        parts.push(el("div", { class: "bar", style: "margin-top:10px" }, [el("div", { class: "grow" }),
+            el("button", { type: "button", class: "secondary", text: "Cancel", title: "Leave without saving anything", onclick: cancel }), save]));
+        panel.replaceChildren.apply(panel, parts);
+    }
+
     // ---------------- ordered
     async function renderOrdered() {
         var data = await getData({ tab: "ordered", page: ui.ordered.page });
         setBanner(data.tracking);
+        if (ui.ordered.preview) { renderImport(); return; }      // coming back to the page must not lose the file being checked
         var parts = [note("About orders", "This is a reminder list, not accounting. When the stock of an ordered item goes up, its order is marked received by itself, using the actual increase. Change the expected date or cancel an order any time; Undo takes back your last action."),
             el("div", { class: "bar" }, [el("div", { class: "grow" }, [el("strong", { text: data.total + (data.total === 1 ? " open order" : " open orders") })]),
                 el("button", { type: "button", class: "secondary", text: "Download Excel", disabled: !data.total && !data.recent.length, title: "Download the open orders and the orders received in the last 30 days as an Excel file", onclick: function () { window.location.href = BASE + "/export?what=ordered"; } }),
-                el("button", { type: "button", class: "secondary", text: "Undo", disabled: !data.can_undo, title: "Undo your last order action", onclick: undo })])];
+                el("button", { type: "button", class: "secondary", text: "Undo", disabled: !data.can_undo, title: "Undo your last order action", onclick: undo })]),
+            importControls()];
         if (!data.open.length) { parts.push(emptyState("No open orders", "Orders you mark as ordered will appear here.")); }
         data.open.forEach(function (order) {
             var date = el("input", { type: "date", min: "2020-01-01", value: order.expected_date || "", "aria-label": "Expected date", title: "When you expect this to arrive" });
@@ -574,7 +784,8 @@
             };
             var age = order.age_days === 0 ? "today" : order.age_days + (order.age_days === 1 ? " day ago" : " days ago");
             var chips = [chip("ordered " + age, "plain", "Placed on " + when(order.ordered_on)), order.expected_date ? chip("expected " + when(order.expected_date), order.overdue ? "bad" : "plain", "Expected arrival date") : null,
-                order.overdue ? chip("Overdue", "bad", "The expected date has passed") : null];
+                order.overdue ? chip("Overdue", "bad", "The expected date has passed") : null,
+                order.linked === false ? chip("mark received yourself", "warn", "The website does not know a design with this name, so it cannot see it arrive") : null];
             parts.push(el("div", { class: "bin" }, [el("div", { class: "item" }, [
                 el("div", { class: "name", text: order.item_name + " × " + order.qty_ordered }),
                 el("div", { class: "chips" }, chips),
@@ -601,18 +812,31 @@
     // ---------------- slow stock
     async function renderSlow() {
         var s = ui.slow;
-        var data = await getData({ tab: "slow", days: s.days, q: s.q, page: s.page });
-        setBanner(data.tracking);
+        var data = await getData({ tab: "slow", days: s.days, q: s.q, page: s.page, sort: s.sort, min_qty: s.twoPlus ? 2 : 1 });
+        if (data.source === "sales") { setBanner({ banner: "Worked out from the shop's sales since " + when(data.sales_since) + ".", stock_days: 99 }); }
+        else { setBanner(data.tracking); }
         var select = el("select", { "aria-label": "Days without a sale", title: "Show items whose quantity has not gone down for at least this long" }, [el("option", { value: "60", text: "60 days" }), el("option", { value: "90", text: "90 days" })]);
         select.value = String(s.days);
         select.addEventListener("change", function () { s.days = parseInt(select.value, 10); s.page = 1; load(); });
+        var order = el("select", { "aria-label": "Order of the list", title: "Which slow designs come first" }, [el("option", { value: "waiting", text: "Longest waiting first" }), el("option", { value: "pieces", text: "Most pieces first" })]);
+        order.value = s.sort;
+        order.addEventListener("change", function () { s.sort = order.value; s.page = 1; load(); });
+        var twoPlus = el("input", { type: "checkbox", title: "Leave out designs with a single piece" });
+        twoPlus.checked = s.twoPlus;
+        twoPlus.addEventListener("change", function () { s.twoPlus = twoPlus.checked; s.page = 1; load(); });
         var parts = [note("About slow stock", "Slow stock is in stock now, but has not sold for the chosen number of days. It uses the shop's sales when they reach back that far, and otherwise the stock changes this site has seen. A restock does not count as a sale. The list only appears once there is enough history, because a shorter history would be misleading."),
-            el("div", { class: "bar" }, [el("label", { class: "inline" }, ["Nothing sold for at least ", select])])];
+            el("div", { class: "bar" }, [el("label", { class: "inline" }, ["Nothing sold for at least ", select]), el("label", { class: "inline" }, ["Show ", order]),
+                el("label", { class: "inline", style: "min-height:44px", title: twoPlus.title }, [twoPlus, "Only 2 or more pieces"])])];
         if (data.insufficient_history) {
             parts.push(emptyState("Not enough history yet", data.message));
         } else {
             parts.push(el("div", { class: "tools" }, [searchBox(s.q, function (value) { s.q = value; s.page = 1; load(); })]));
             parts.push(el("div", { class: "heading" }, ["Slow items", el("small", { text: String(data.total) })]));
+            if (data.total) {
+                var totalsLine = data.summary.designs + (data.summary.designs === 1 ? " design, " : " designs, ") + data.summary.pieces + (data.summary.pieces === 1 ? " piece" : " pieces");
+                if (data.summary.never_sold) { totalsLine += " \u00b7 " + data.summary.never_sold + " with no sale since " + when(data.sales_since); }
+                parts.push(el("div", { class: "meta", id: "slowSummary", style: "margin:0 0 10px", text: totalsLine }));
+            }
             if (!data.rows.length) { parts.push(emptyState("No slow items", "Everything in stock has sold recently.")); }
             data.rows.forEach(function (row) {
                 parts.push(el("div", { class: "bin" }, [el("div", { class: "item" }, [el("div", { class: "name", text: row.item_name }),
@@ -650,6 +874,7 @@
                         text: data.unmatched_count + " sold design" + (data.unmatched_count === 1 ? "" : "s") + " match no item in the catalogue, for example: " + data.unmatched_samples.slice(0, 5).join(", ") + (data.unmatched_count > 5 ? ", \u2026" : "") }) : el("div", { class: "meta", text: "Every sold design matches the catalogue." })]));
             }
             reset.style.display = data.company_pin ? "" : "none";
+            document.getElementById("salesDownload").style.display = data.has_data ? "" : "none";
             if (data.company_pin) { reset.textContent = "Reset company pin"; reset.title = "Forget which Tally company the sales data belongs to (pin " + data.company_pin + "). The data stays; the next sales push sets a new company."; }
         } catch (error) { body.textContent = error.message || "Could not load the sales data."; }
     }
@@ -666,7 +891,7 @@
         if (!panel.firstChild) { panel.appendChild(el("div", { class: "loading", text: "Loading…" })); }
         try {
             await renderers[current]();
-            if (ticket === loadCount) { quiet(); }
+            if (ticket === loadCount && toast.className.indexOf("error") >= 0) { quiet(); }
             refreshCounts();
         } catch (error) {
             say(error.message || "Could not load. Please try again.", true);
@@ -680,6 +905,7 @@
         try { window.location.hash = tab; } catch (error) { /* ignore */ }
         panel.replaceChildren();
         window.scrollTo(0, 0);
+        quiet();
         load();
     }
     Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (button) {
