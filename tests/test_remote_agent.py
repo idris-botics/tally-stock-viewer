@@ -434,6 +434,22 @@ class Installing(Shop):
         self.assertEqual(agent.state["last_release"], 1)
         self.assertNotIn("/End", self.calls(s), "installing must not restart the feeder")
 
+    def test_a_former_github_address_is_replaced_and_any_other_is_left_alone(self):
+        s = self.shop()
+        agent = remote_agent.Agent(s["home"])
+        local = bat.git(s["shop"], "remote", "get-url", "origin")
+        self.assertIsNone(agent.use_current_address())
+        self.assertEqual(bat.git(s["shop"], "remote", "get-url", "origin"), local)
+        for former in ("https://github.com/idris900323/tally-stock-viewer.git", "https://x@GitHub.com/idris900323/tally-stock-viewer"):
+            bat.git(s["shop"], "remote", "set-url", "origin", former)
+            current = agent.use_current_address()
+            self.assertEqual(current, "https://github.com/idris-botics/" + former.rsplit("/", 1)[1])
+            self.assertEqual(bat.git(s["shop"], "remote", "get-url", "origin"), current)
+        for other in ("https://github.com/someone/tally-stock-viewer.git", "https://github.com/idris900323/other.git",
+                      "https://github.com.example.invalid/idris900323/tally-stock-viewer.git"):
+            bat.git(s["shop"], "remote", "set-url", "origin", other)
+            self.assertIsNone(agent.use_current_address(), other)
+
     def test_an_unconfirmed_fingerprint_installs_nothing(self):
         s = self.shop()
         self.sign(s, 1)

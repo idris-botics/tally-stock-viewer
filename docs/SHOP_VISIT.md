@@ -8,7 +8,7 @@ At the end of this visit you should be able to update the shop from home. You do
 - [ ] The new code and `tools/shop/shop_owner.pub` are on GitHub's `main`, and the website deploy shows **Live**.
 - [ ] You sent **release 1** (`tools\shop_release.py new`).
 - [ ] This link shows `version 2026-11-30` in its first line (GitHub can take a few minutes to show a change):
-      `https://raw.githubusercontent.com/idris900323/tally-stock-viewer/main/tools/shop/SHOP_UPDATE.bat`
+      `https://raw.githubusercontent.com/idris-botics/tally-stock-viewer/main/tools/shop/SHOP_UPDATE.bat`
 - [ ] **Take your laptop**, so you can test a remote update while you are still at the shop.
 - [ ] You know the Windows administrator password of the shop PC (needed for part B).
 

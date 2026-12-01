@@ -37,6 +37,8 @@ TAG_PREFIX = "shop-release-"
 LOCAL_REFS = "refs/shop-releases/"
 FETCH_SPEC = "+refs/tags/%s*:%s%s*" % (TAG_PREFIX, LOCAL_REFS, TAG_PREFIX)
 AGENT_TASK = "TallyRemoteUpdate"
+REPO_OWNER = "idris-botics"
+FORMER_ADDRESS = re.compile(r"(?i)^https://(?:[^/@]+@)?github\.com/idris900323/(tally-stock-viewer(?:\.git)?/?)$")
 SSH_SIGNATURE = "-----BEGIN SSH SIGNATURE-----"
 # The only .env settings a release may change. Never the token, the website address, Tally's address or MACHINE_ROLE.
 SETTINGS = {
@@ -230,6 +232,17 @@ class Agent:
         return out.strip()
 
     # ------------------------------------------------------------------ releases
+    def use_current_address(self):
+        """The repository's GitHub address changed: store the current one instead of relying on GitHub to redirect.
+        Returns the new address, or None when there was nothing to change."""
+        url = self.must_git("remote", "get-url", "origin", why="this git checkout has no remote called origin")
+        match = FORMER_ADDRESS.match(url)
+        if not match:
+            return None
+        current = "https://github.com/%s/%s" % (REPO_OWNER, match.group(1))
+        self.must_git("remote", "set-url", "origin", current, why="could not change the GitHub address")
+        return current
+
     def fetch(self):
         code, _, err = self.git("fetch", "--quiet", "--no-tags", "--prune", "origin", FETCH_SPEC, timeout=300)
         if code != 0:
@@ -675,6 +688,9 @@ def install(folder, ask=input, say=print, schtasks=None, test_seconds=180):
     if ask("Compare it with the one you wrote down on your own laptop. Type YES if they are the same: ").strip().upper() != "YES":
         raise UpdateError("the fingerprint was not confirmed; nothing was installed")
     agent = write_home(folder, home, open(key_file, encoding="utf-8").read(), git, ssh_keygen, task, schtasks)
+    current = agent.use_current_address()
+    if current:
+        say("The GitHub address was updated to %s" % current)
     if not agent.fetch():
         raise UpdateError("could not fetch from GitHub")
     newest = agent.newest_verified(agent.releases())
