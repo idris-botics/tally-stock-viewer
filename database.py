@@ -472,6 +472,7 @@ def init_database():
         _ensure_stock_capture_schema(conn)
         _ensure_stock_mgmt_schema(conn)
         _ensure_sales_schema(conn)
+        _ensure_purchase_schema(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_created_at ON users(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_account_logs_timestamp ON account_logs(timestamp)")
         seed_default_data(conn)
@@ -761,6 +762,26 @@ def _ensure_sales_schema(conn):
     # (item_key, day) plus the two columns the Stock Management queries sum, so they are answered from the index alone
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_lines_item_day ON sales_lines (item_key, day, kind, qty)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_lines_day ON sales_lines (day)")
+
+
+def _ensure_purchase_schema(conn):
+    """Stock lines bought (and sent back to a supplier), pushed from Tally like the sales lines. They show when a design
+    arrived and how many came. No supplier, price or amount is ever stored."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS purchase_lines (
+            voucher_key TEXT NOT NULL,
+            day TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            item_key TEXT NOT NULL,
+            item_name TEXT,
+            qty INTEGER NOT NULL,
+            PRIMARY KEY (voucher_key, kind, item_key)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_purchase_lines_item_day ON purchase_lines (item_key, day, kind, qty)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_purchase_lines_day ON purchase_lines (day)")
 
 
 def _ensure_users_schema(conn):

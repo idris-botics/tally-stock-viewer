@@ -257,6 +257,7 @@ PUBLIC_ENDPOINTS = {
     "intake_sync_data",
     # The same shop-side push, for sales lines: its own INTAKE_SYNC_TOKEN check inside the view (see intake_sales()).
     "intake_sales",
+    "intake_purchases",       # likewise: the bought lines
     # Called by scripts/push_new_images.py from another machine after it
     # SCPs new images onto Render's disk -- has its own independent
     # RESCAN_TRIGGER_TOKEN check inside the view itself (see
@@ -657,7 +658,7 @@ _ACTIVITY_COUNTED_GET_ENDPOINTS = {
 # Never counted for any method (public/machine endpoints and pollers).
 _ACTIVITY_EXCLUDED_ENDPOINTS = {
     "static", "health", "robots_txt", "logout",
-    "intake_sync_data", "intake_sales", "trigger_rescan", "system_authorize_device",
+    "intake_sync_data", "intake_sales", "intake_purchases", "trigger_rescan", "system_authorize_device",
 }
 
 _activity_lock = threading.Lock()
@@ -6639,6 +6640,8 @@ def _stock_sell_again_compute(conn, covered_from):
     last_day = conn.execute("SELECT MAX(day) FROM sales_lines").fetchone()[0]
     if not covered_from or not last_day:
         return None
+    # months the shop sent empty (before its company's first entry) are "covered" but are not evidence of anything
+    covered_from = max(covered_from, conn.execute("SELECT MIN(day) FROM sales_lines").fetchone()[0])
     earliest = _ordinal(covered_from) + STOCK_AGAIN_PAST_DAYS
     newest = _ordinal(last_day) - STOCK_AGAIN_DAYS + 1
     cutoffs = list(range(newest, earliest - 1, -STOCK_AGAIN_STEP_DAYS))[:STOCK_AGAIN_MAX_DATES]
@@ -6675,6 +6678,15 @@ def _ordinal(day_text):
         return datetime.fromisoformat(day_text).toordinal() if day_text else 0
     except ValueError:
         return 0
+
+
+def _stock_last_bought(conn):
+    """{item_key: (last day bought, how many came that day)} from the purchase lines. Empty until the shop sends them."""
+    found = {}
+    for key, day, qty in conn.execute("SELECT item_key, day, SUM(qty) FROM purchase_lines WHERE kind = 'purchase' "
+                                      "GROUP BY item_key, day ORDER BY item_key, day"):
+        found[key] = (day, qty)                                    # the last one wins
+    return found
 
 
 def _stock_needs_compute(conn, settings):
@@ -6722,6 +6734,8 @@ def _stock_needs_compute(conn, settings):
     def on_hand(key):
         return state[key][1] if key in state else 0
 
+    bought = _stock_last_bought(conn)
+
     def suggested(key):
         """How many to ORDER: up to the usual stock level (the last restock, else about a month of sales), never above the
         most the shop keeps, less what is in stock now. At least 1."""
@@ -6739,7 +6753,8 @@ def _stock_needs_compute(conn, settings):
         return {"item_key": key, "item_name": entry[0] if entry else name or key, "car": car or _stock_car_of(key, catalogue), "sold": sold,
                 "window_days": window_days, "last_sold": last, "sold_out_since": since, "open_order": orders.get(key),
                 "on_order_list": key in on_list, "suggested_qty": suggested(key), "in_stock": on_hand(key), "sold_90": recent,
-                "repeat_90": repeat, "again_percent": again_percent(recent, repeat), "last_year": last_year.get(key)}
+                "repeat_90": repeat, "again_percent": again_percent(recent, repeat), "last_year": last_year.get(key),
+                "last_bought": bought.get(key, (None, None))[0], "bought_qty": bought.get(key, (None, None))[1]}
 
     # 0. order first: sells repeatedly (on different days) and has one piece or none. One flat list, best sellers first; already ordered ones last.
     first_rows = []
@@ -6939,17 +6954,20 @@ def _stock_tab_slow(conn, days, q, page, order="waiting", min_qty=1):
     if first_day and (today - datetime.strptime(first_day, "%Y-%m-%d").date()).days >= days:
         last_sale = {row[0]: row[1] for row in conn.execute("SELECT item_key, MAX(day) FROM sales_lines WHERE kind = 'sale' GROUP BY item_key")}
         arrived = {row[0]: row[1] for row in conn.execute("SELECT item_key, MAX(day_ist) FROM stock_events WHERE qty_before = 0 AND qty_after > 0 GROUP BY item_key")}
+        bought = _stock_last_bought(conn)
         rows = []
         for key, (name, qty) in _stock_state_map(conn).items():
             if (query and query not in key) or qty < min_qty:
                 continue
             since = last_sale.get(key) or first_day
-            if arrived.get(key) and arrived[key] > since:                 # it came into stock after its last sale: it has only just started waiting
-                since = arrived[key]
+            came = max(arrived.get(key) or "", bought.get(key, ("",))[0])
+            if came > since:                                              # it came into stock after its last sale: it has only just started waiting
+                since = came
             sitting = (today - datetime.strptime(since, "%Y-%m-%d").date()).days
             if sitting >= days:
                 rows.append(((-sitting, -qty, key), {"item_key": key, "item_name": name, "qty": qty, "last_sold": last_sale.get(key),
-                                                     "last_decrease": last_sale.get(key), "days_sitting": sitting}))
+                                                     "last_decrease": last_sale.get(key), "days_sitting": sitting,
+                                                     "last_bought": bought.get(key, (None, None))[0], "bought_qty": bought.get(key, (None, None))[1]}))
         payload = _stock_slow_page(rows, page, order)
         payload["summary"]["never_sold"] = sum(1 for _key, row in rows if not row["last_sold"])
         payload.update(tab="slow", days=days, tracking=tracking, source="sales", sales_since=first_day)
@@ -7599,7 +7617,7 @@ def _sales_day(value):
         return None
 
 
-def _validate_sales_payload(payload):
+def _validate_sales_payload(payload, kinds=("sale", "return")):
     """Checks a pushed sales body and returns (clean, error). `clean` = {company, from, to, rows}; rows are
     (voucher_key, day, kind, item_key, item_name, qty) with duplicates inside the request (same voucher, kind and
     cleaned item name) summed. `error` is a short fixed sentence naming the field and the line number; it never holds
@@ -7616,6 +7634,8 @@ def _validate_sales_payload(payload):
         return None, "to must be a date like 2026-01-31"
     if first > last:
         return None, "from must not be after to"
+    if not isinstance(payload.get("older", False), bool):
+        return None, "older must be true or false"
     if (last - first).days > SALES_MAX_RANGE_DAYS:
         return None, f"the range must be at most {SALES_MAX_RANGE_DAYS} days"
     lines = payload.get("lines")
@@ -7636,8 +7656,8 @@ def _validate_sales_payload(payload):
         if not first <= day <= last:
             return None, f"line {index}: d must lie inside from and to"
         kind = row.get("k")
-        if kind not in ("sale", "return"):
-            return None, f"line {index}: k must be sale or return"
+        if kind not in kinds:
+            return None, f"line {index}: k must be {kinds[0]} or {kinds[1]}"
         name = row.get("i")
         if not isinstance(name, str) or not name.strip() or len(name) > 200:
             return None, f"line {index}: i must be 1 to 200 characters"
@@ -7655,7 +7675,7 @@ def _validate_sales_payload(payload):
         else:
             merged[slot] = [voucher, day.isoformat(), kind, item_key, re.sub(r"\s+", " ", name).strip(), qty]
     rows = [tuple(entry) for entry in merged.values()]
-    return {"company": company, "from": first.isoformat(), "to": last.isoformat(), "rows": rows}, None
+    return {"company": company, "from": first.isoformat(), "to": last.isoformat(), "rows": rows, "older": payload.get("older", False)}, None
 
 
 @contextmanager
@@ -7695,7 +7715,7 @@ def _json_dict(text):
     return value if isinstance(value, dict) else None
 
 
-def _sales_record_refusal(conn, status, message, payload=None, clean=None):
+def _sales_record_refusal(conn, status, message, payload=None, clean=None, stream="sales"):
     """Remembers the shop's last refused push. Called only once the intake token was accepted. `clean` (a validated push) or
     `payload` (whatever the body was, possibly broken) give the range and the number of lines when they can be told."""
     first = last = count = None
@@ -7705,31 +7725,31 @@ def _sales_record_refusal(conn, status, message, payload=None, clean=None):
         first = payload.get("from") if _sales_day(payload.get("from")) else None
         last = payload.get("to") if _sales_day(payload.get("to")) else None
         count = len(payload["lines"]) if isinstance(payload.get("lines"), list) else None
-    _capture_meta_set(conn, "sales_last_refused", json.dumps({
+    _capture_meta_set(conn, stream + "_last_refused", json.dumps({
         "utc": _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S"), "status": status, "reason": str(message)[:120],
         "from": first, "to": last, "lines": count}))
 
 
-def _sales_refused_after_token(message, status, payload=None):
+def _sales_refused_after_token(message, status, payload=None, stream="sales"):
     """A refusal that happens before the push is applied (too large, invalid): record it, then answer. Recording never changes the answer."""
     try:
         with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
-            _sales_record_refusal(conn, status, message, payload)
+            _sales_record_refusal(conn, status, message, payload, stream=stream)
         _stock_mgmt_cache_clear()
     except Exception:
         pass
     return _sales_refusal(message, status)
 
 
-def _sales_extend_coverage(conn, first, last):
+def _sales_extend_coverage(conn, first, last, stream="sales"):
     """sales_covered_from = the earliest day the pushes have reached WITHOUT A GAP. The first push sets it; a push that touches or
     overlaps the covered stretch (it ends no earlier than the day before it starts) moves it back; a push after a gap leaves it."""
-    covered = _capture_meta_get(conn, "sales_covered_from")
+    covered = _capture_meta_get(conn, stream + "_covered_from")
     covered_day = _sales_day(covered)
     if covered_day is None:
-        _capture_meta_set(conn, "sales_covered_from", first)
+        _capture_meta_set(conn, stream + "_covered_from", first)
     elif first < covered and _sales_day(last) >= covered_day - timedelta(days=1):
-        _capture_meta_set(conn, "sales_covered_from", first)
+        _capture_meta_set(conn, stream + "_covered_from", first)
 
 
 def _sales_coverage_start(conn, first_stored_day):
@@ -7739,8 +7759,86 @@ def _sales_coverage_start(conn, first_stored_day):
     return covered if _sales_day(covered) is not None else first_stored_day
 
 
-@app.route("/admin/intake/sales", methods=["POST"])
-def intake_sales():
+# The two streams the shop sends. Their lines live in separate tables; everything else about taking them in is the same.
+INTAKE_STREAMS = {"sales": {"table": "sales_lines", "kinds": ("sale", "return"), "word": "sales"},
+                  "purchases": {"table": "purchase_lines", "kinds": ("purchase", "purchase_return"), "word": "purchase"}}
+
+
+def _first_current_day(conn, table, stream):
+    """The first day of the CURRENT company's lines: everything up to <stream>_older_until came from older years."""
+    older_until = _capture_meta_get(conn, stream + "_older_until") or ""
+    return conn.execute(f"SELECT MIN(day) FROM {table} WHERE day > ?", (older_until,)).fetchone()[0]
+
+
+def _older_year_refusal(conn, pinned, clean):
+    """Why a push for an older year cannot be taken, or None. An older year is another Tally company (the shop starts a
+    new one each year). It may only add days BEFORE the current company's own lines, so it can never change them."""
+    if not pinned:
+        return "an older year can only be added after the current company's sales have arrived", 409
+    if pinned == clean["company"]:
+        return "this is the current company, not an older year", 409
+    if not clean["rows"]:
+        return "an older year push must have lines", 422
+    starts = [day for day in (_first_current_day(conn, "sales_lines", "sales"),
+                              _first_current_day(conn, "purchase_lines", "purchases")) if day]
+    if not starts or clean["to"] >= min(starts):
+        return "an older year may only add days before the current company's sales begin", 409
+    return None
+
+
+def _store_intake(conn, stream, clean, force):
+    """Replaces the stored lines of the pushed range inside one transaction. Returns (refusal or None, lines replaced)."""
+    table = INTAKE_STREAMS[stream]["table"]
+    rows, first, last = clean["rows"], clean["from"], clean["to"]
+    pinned = _capture_meta_get(conn, "sales_company_hash")
+    older_until = _capture_meta_get(conn, stream + "_older_until")
+    delete_from = first
+    if clean["older"]:
+        refused = _older_year_refusal(conn, pinned, clean)
+        if refused:
+            return refused, 0
+    elif pinned and pinned != clean["company"]:
+        return ("company mismatch", 409), 0
+    elif older_until and first <= older_until:
+        # The current company sends empty months from before its first entry. They must not wipe an older year: its days
+        # are only replaced when this push really has lines on them.
+        overlapping = [row[1] for row in rows if row[1] <= older_until]
+        if not overlapping:
+            delete_from = (_sales_day(older_until) + timedelta(days=1)).isoformat()
+        else:
+            before = (_sales_day(min(overlapping)) - timedelta(days=1)).isoformat()
+            delete_from = min(overlapping)
+            older_until = min(older_until, before)
+            _capture_meta_set(conn, stream + "_older_until", older_until)
+    stored = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE day BETWEEN ? AND ?", (delete_from, last)).fetchone()[0]
+    if not force and ((not rows and stored >= SALES_GUARD_EMPTY_MIN_STORED)
+                      or (stored >= SALES_GUARD_SHRINK_MIN_STORED and len(rows) * 100 < SALES_GUARD_SHRINK_PERCENT * stored)):
+        logger.warning("Cloud %s intake: push refused (%d lines pushed, %d stored in %s..%s)", INTAKE_STREAMS[stream]["word"],
+                       len(rows), stored, first, last)
+        return (f"this push would remove most of the stored {INTAKE_STREAMS[stream]['word']} lines", 422), 0
+    if not pinned:
+        _capture_meta_set(conn, "sales_company_hash", clean["company"])
+    deleted = conn.execute(f"DELETE FROM {table} WHERE day BETWEEN ? AND ?", (delete_from, last)).rowcount
+    conn.executemany(f"INSERT OR REPLACE INTO {table} (voucher_key, day, kind, item_key, item_name, qty) VALUES (?, ?, ?, ?, ?, ?)", rows)
+    now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
+    summary = json.dumps({"utc": now_text, "from": first, "to": last, "lines": len(rows)})
+    if clean["older"]:                      # "last received" stays about the current company: it is the shop's health sign
+        _capture_meta_set(conn, stream + "_older_until", max(older_until or "", last))
+        _capture_meta_set(conn, stream + "_older_last", summary)
+    else:
+        _capture_meta_set(conn, stream + "_last_sync_utc", now_text)
+        _capture_meta_set(conn, stream + "_last_from", first)
+        _capture_meta_set(conn, stream + "_last_to", last)
+        _capture_meta_set(conn, stream + "_last_accepted", summary)
+    _sales_extend_coverage(conn, first, last, stream)
+    today = _today_ist()
+    if _capture_meta_get(conn, f"last_{stream}_prune_day_ist") != today:      # once per IST day, never per push
+        conn.execute(f"DELETE FROM {table} WHERE day < ?", (_ist_day_minus(SALES_RETENTION_DAYS),))
+        _capture_meta_set(conn, f"last_{stream}_prune_day_ist", today)
+    return None, deleted
+
+
+def _line_intake(stream):
     expected_token = Config.INTAKE_SYNC_TOKEN
     if not expected_token:
         return jsonify({"error": "Intake sync is not configured. Set INTAKE_SYNC_TOKEN in .env to enable it."}), 403
@@ -7749,66 +7847,55 @@ def intake_sales():
         return jsonify({"error": "Invalid or missing intake token."}), 403
 
     if request.content_length is not None and request.content_length > SALES_MAX_BODY_BYTES:
-        return _sales_refused_after_token("body too large", 413)
+        return _sales_refused_after_token("body too large", 413, stream=stream)
     raw = request.stream.read(SALES_MAX_BODY_BYTES + 1)
     if len(raw) > SALES_MAX_BODY_BYTES:
-        return _sales_refused_after_token("body too large", 413)
+        return _sales_refused_after_token("body too large", 413, stream=stream)
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         payload = None
-    clean, error = _validate_sales_payload(payload)
+    clean, error = _validate_sales_payload(payload, INTAKE_STREAMS[stream]["kinds"])
     if error is not None:
-        return _sales_refused_after_token(error, 422, payload)
+        return _sales_refused_after_token(error, 422, payload, stream=stream)
 
     force = request.headers.get("X-Intake-Force") == "1"
     rows = clean["rows"]
+    word = INTAKE_STREAMS[stream]["word"]
     if not _SALES_INTAKE_LOCK.acquire(timeout=SALES_LOCK_TIMEOUT_SECONDS):
         return jsonify({"error": "busy"}), 503
     try:
-        refused = None
         with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
-            pinned = _capture_meta_get(conn, "sales_company_hash")
-            stored = conn.execute("SELECT COUNT(*) FROM sales_lines WHERE day BETWEEN ? AND ?", (clean["from"], clean["to"])).fetchone()[0]
-            if pinned and pinned != clean["company"]:
-                refused = ("company mismatch", 409)
-            elif not force and ((not rows and stored >= SALES_GUARD_EMPTY_MIN_STORED)
-                                or (stored >= SALES_GUARD_SHRINK_MIN_STORED and len(rows) * 100 < SALES_GUARD_SHRINK_PERCENT * stored)):
-                logger.warning("Cloud sales intake: push refused (%d lines pushed, %d stored in %s..%s)",
-                               len(rows), stored, clean["from"], clean["to"])
-                refused = ("this push would remove most of the stored sales lines", 422)
+            refused, deleted = _store_intake(conn, stream, clean, force)
             if refused:
-                _sales_record_refusal(conn, refused[1], refused[0], clean=clean)
-            else:
-                if not pinned:
-                    _capture_meta_set(conn, "sales_company_hash", clean["company"])
-                deleted = conn.execute("DELETE FROM sales_lines WHERE day BETWEEN ? AND ?", (clean["from"], clean["to"])).rowcount
-                conn.executemany("INSERT OR REPLACE INTO sales_lines (voucher_key, day, kind, item_key, item_name, qty) VALUES (?, ?, ?, ?, ?, ?)", rows)
-                now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
-                _capture_meta_set(conn, "sales_last_sync_utc", now_text)
-                _capture_meta_set(conn, "sales_last_from", clean["from"])
-                _capture_meta_set(conn, "sales_last_to", clean["to"])
-                _capture_meta_set(conn, "sales_last_accepted", json.dumps({"utc": now_text, "from": clean["from"], "to": clean["to"], "lines": len(rows)}))
-                _sales_extend_coverage(conn, clean["from"], clean["to"])
-                today = _today_ist()
-                if _capture_meta_get(conn, "last_sales_prune_day_ist") != today:      # once per IST day, never per push
-                    conn.execute("DELETE FROM sales_lines WHERE day < ?", (_ist_day_minus(SALES_RETENTION_DAYS),))
-                    _capture_meta_set(conn, "last_sales_prune_day_ist", today)
+                _sales_record_refusal(conn, refused[1], refused[0], clean=clean, stream=stream)
         _stock_mgmt_cache_clear()
         if refused:
             return _sales_refusal(*refused)
-        logger.info("Cloud sales intake: %s..%s, %d lines (%d replaced)", clean["from"], clean["to"], len(rows), deleted)
+        logger.info(f"Cloud {word} intake: %s..%s, %d lines (%d replaced)%s", clean["from"], clean["to"], len(rows), deleted,
+                    " from an older year" if clean["older"] else "")
         return jsonify({"ok": True, "from": clean["from"], "to": clean["to"], "deleted": deleted, "inserted": len(rows)})
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc).lower() or "busy" in str(exc).lower():
             return jsonify({"error": "busy"}), 503
-        logger.warning("Cloud sales intake failed (%s)", type(exc).__name__)
-        return jsonify({"error": "Could not store the sales data."}), 500
+        logger.warning("Cloud %s intake failed (%s)", word, type(exc).__name__)
+        return jsonify({"error": f"Could not store the {word} data."}), 500
     except Exception as exc:
-        logger.warning("Cloud sales intake failed (%s)", type(exc).__name__)      # class name only: never item names or paths
-        return jsonify({"error": "Could not store the sales data."}), 500
+        logger.warning("Cloud %s intake failed (%s)", word, type(exc).__name__)      # class name only: never item names or paths
+        return jsonify({"error": f"Could not store the {word} data."}), 500
     finally:
         _SALES_INTAKE_LOCK.release()
+
+
+@app.route("/admin/intake/sales", methods=["POST"])
+def intake_sales():
+    return _line_intake("sales")
+
+
+@app.route("/admin/intake/purchases", methods=["POST"])
+def intake_purchases():
+    """Bought lines, in the same shape as the sales push with k = "purchase" or "purchase_return"."""
+    return _line_intake("purchases")
 
 
 def _sales_status_payload():
@@ -7820,6 +7907,8 @@ def _sales_status_payload():
             "SELECT substr(day, 1, 7), COUNT(DISTINCT voucher_key), "
             "COALESCE(SUM(CASE WHEN kind = 'sale' THEN qty END), 0), COALESCE(SUM(CASE WHEN kind = 'return' THEN qty END), 0) "
             "FROM sales_lines GROUP BY substr(day, 1, 7) ORDER BY 1")]
+        bought_lines, bought_first, bought_last = conn.execute("SELECT COUNT(*), MIN(day), MAX(day) FROM purchase_lines").fetchone()
+        older_until = _capture_meta_get(conn, "sales_older_until")
         sold = [row[0] for row in conn.execute("SELECT DISTINCT item_key FROM sales_lines")]
         known = set(_stock_catalogue()["items"]) | set(_stock_state_map(conn))
     unmatched = sorted(key for key in sold if key not in known)
@@ -7850,6 +7939,8 @@ def _sales_status_payload():
         "first_day": first_day, "last_day": last_day, "total_lines": total, "vouchers": vouchers, "items": items,
         "months": months, "unmatched_count": len(unmatched), "unmatched_samples": unmatched[:20],
         "company_pin": pin[:6] if pin else None,
+        "purchases": {"lines": bought_lines, "first_day": bought_first, "last_day": bought_last},
+        "older_until": older_until,
     }
 
 
