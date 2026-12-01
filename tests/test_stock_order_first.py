@@ -200,6 +200,41 @@ class SoldAgainWhenInStock(SoldAgain):
     test_a_share_never_falls_as_sales_rise = None
 
 
+class SuggestedFromPurchases(V2Base):
+    def buy(self, name, qty, days_ago, kind="purchase"):
+        self.counter += 1
+        self.sql("INSERT INTO purchase_lines VALUES (?, ?, ?, ?, ?, ?)", (f"p{self.counter:07x}", day(days_ago), kind, name.upper(), name, qty))
+        self.app_module._stock_mgmt_cache_clear()
+
+    def row(self, name):
+        return [r for r in self.get("sold")["rows"] if r["item_name"] == name][0]
+
+    def test_what_the_shop_usually_buys_of_that_design_wins(self):
+        name = self.item("CARA", 1)
+        self.sale(name, 12, 10)
+        self.assertEqual(self.row(name)["suggested_qty"], 3)                              # no purchases yet: a month of sales, at most 3
+        for ago, qty in ((200, 1), (150, 6), (100, 8), (40, 6)):
+            self.buy(name, qty, ago)
+        row = self.row(name)
+        self.assertEqual((row["suggested_qty"], row["usual_buy"], row["last_bought"], row["bought_qty"]), (6, 6, day(40), 6))     # the last three: 6, 8, 6
+        self.buy(name, 4, 30, kind="purchase_return")
+        self.assertEqual(self.row(name)["usual_buy"], 6)                                  # a day with only a return is not a purchase
+
+    def test_two_purchases_take_the_higher_middle_and_it_is_never_absurd(self):
+        a, b = self.item("CARA", 1), self.item("CARA", 2)
+        for name in (a, b):
+            self.sale(name, 5, 10)
+        self.buy(a, 2, 100); self.buy(a, 5, 50)
+        self.buy(b, 500, 50)
+        self.assertEqual(self.row(a)["suggested_qty"], 4)                                 # between 2 and 5, rounded up
+        self.assertEqual(self.row(b)["suggested_qty"], 24)
+
+    def test_the_stock_on_the_shelf_is_not_taken_off_a_usual_purchase(self):
+        name = self.item("CARA", 1)
+        self.sale(name, 9, 10); self.sale(name, 1, 11); self.in_stock(name, 1); self.buy(name, 2, 60)
+        self.assertEqual(self.get("first")["rows"][0]["suggested_qty"], 2)
+
+
 class PuttingAReceivedOrderRight(V2Base):
     def setUp(self):
         super().setUp()
@@ -343,7 +378,9 @@ class SlowStockOrderAndFilter(V2Base):
 
     def test_the_totals_cover_the_whole_list_and_single_pieces_can_be_left_out(self):
         data = self.slow()
-        self.assertEqual(data["summary"], {"designs": 3, "pieces": 14, "never_sold": 1})
+        self.assertEqual({k: v for k, v in data["summary"].items() if k != "ages"}, {"designs": 3, "pieces": 14, "never_sold": 1})
+        self.assertEqual([(a["label"], a["designs"], a["pieces"]) for a in data["summary"]["ages"]],
+                         [("2 to 3 months", 1, 9), ("3 to 6 months", 1, 1), ("over 6 months", 1, 4)])
         self.assertEqual(data["sales_since"], day(200))
         two = self.slow(min_qty=2)
         self.assertEqual((two["summary"]["designs"], two["summary"]["pieces"], two["total"]), (2, 13, 2))

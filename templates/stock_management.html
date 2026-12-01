@@ -284,7 +284,7 @@
         return { box: box, input: input };
     }
     function itemActions(row) {
-        var qty = stepper(row.suggested_qty, "Quantity to order", "Suggested: up to the usual stock level (the last restock, or about a month of sales) within the most you keep, less what is in stock now. Change it if you like.");
+        var qty = stepper(row.suggested_qty, "Quantity to order", "Suggested: what you usually buy of this design at a time if the purchase records show it; otherwise about a month of sales within the most you keep, less what is in stock now. Change it if you like.");
         var primary = el("button", { type: "button", class: row.on_order_list ? "secondary" : "", text: row.on_order_list ? "✓ On list - update" : "Add to order list",
             title: row.on_order_list ? "Already on your order list. Tap to save a changed quantity." : "Put this item on your order list with this quantity" });
         var remove = el("button", { type: "button", class: "btn-delete", text: "Remove from list", title: "Take this item off your order list", style: row.on_order_list ? "" : "display:none" });
@@ -327,7 +327,9 @@
             : "In your own sales history, " + againText(percent) + " designs that had sold about this much in 90 days sold again within the next 30 days (including ones that may have had nothing to sell, so the true figure for a design on the shelf is likely higher). It describes the group, not a promise about this design.";
     }
     function boughtChip(row) {
-        return row.last_bought ? chip("last bought " + when(row.last_bought) + (row.bought_qty ? " (" + row.bought_qty + " came)" : ""), "plain", "The latest purchase of this design in the shop's records") : null;
+        if (!row.last_bought) { return null; }
+        var more = row.usual_buy ? " \u00b7 usually " + row.usual_buy + " at a time" : (row.bought_qty ? " (" + row.bought_qty + " came)" : "");
+        return chip("last bought " + when(row.last_bought) + more, "plain", "From the shop's purchase records. The suggested quantity follows what you usually buy of this design (the middle of its last three purchases).");
     }
     function againChip(row) {
         if (row.sold_90 >= 3 && !row.repeat_90) {
@@ -685,7 +687,7 @@
             var result = await send("/import", { action: "preview", file: await readAsBase64(file) });
             if (!result.ok) { say(result.data.error || "Could not read that file.", true); return; }
             // what will be saved for each line: a design the site already has an identical open order for starts unticked
-            result.data.lines.forEach(function (line) { line.pick = !line.open_orders.length; line.use = line.item_name; line.count = line.qty; });
+            result.data.lines.forEach(function (line) { line.pick = !line.open_orders.length && line.arrived_qty < line.qty; line.use = line.item_name; line.count = line.qty; });
             quiet();
             ui.ordered.preview = result.data;
             ui.ordered.fileName = file.name;
@@ -719,6 +721,10 @@
         if (line.match === "none") { chips.push(chip("name not recognised", "bad", "No design on the website has this name. Pick it from the list below if it is there; a name kept as written is not marked received by itself.")); }
         chips.push(chip("ordered " + when(line.ordered_on), "plain", "Order date"));
         if (line.expected_date) { chips.push(chip("expected " + when(line.expected_date), "plain", "Expected date")); }
+        if (line.arrived_qty) {
+            chips.push(chip(line.arrived_qty >= line.qty ? "probably arrived: bought " + line.arrived_qty + " on " + when(line.arrived_on) : "bought " + line.arrived_qty + " since, on " + when(line.arrived_on),
+                line.arrived_qty >= line.qty ? "bad" : "warn", "The shop's purchase records show this design coming in after the order date. Untick it if it has arrived."));
+        }
         if (line.already_there) { chips.push(chip("looks already imported", "bad", "There is an open order for this design with the same quantity and date")); }
         else if (line.open_orders.length) { chips.push(chip("already has an open order", "warn", line.open_orders.map(function (o) { return o.qty + " ordered " + when(o.ordered_on); }).join(", "))); }
         var body = [el("div", { style: "display:flex;gap:12px;align-items:flex-start" }, [tick, el("div", { class: "name", text: line.item_name })]),
@@ -869,6 +875,14 @@
                 var totalsLine = data.summary.designs + (data.summary.designs === 1 ? " design, " : " designs, ") + data.summary.pieces + (data.summary.pieces === 1 ? " piece" : " pieces");
                 if (data.summary.never_sold) { totalsLine += " \u00b7 " + data.summary.never_sold + " with no sale since " + when(data.sales_since); }
                 parts.push(el("div", { class: "meta", id: "slowSummary", style: "margin:0 0 10px", text: totalsLine }));
+                // how long it has been waiting; tapping "3 to 6 months" or older shows only those and older
+                var ages = data.summary.ages.filter(function (age) { return age.from_days >= s.days; });
+                parts.push(el("div", { class: "tiles", id: "slowAges" }, ages.map(function (age) {
+                    return el("button", { type: "button", class: "tile", "aria-pressed": age.from_days === s.days && s.days > 60 ? "true" : "false",
+                        title: "Waiting " + age.label + ". Tap to show these and older ones; tap again to show everything.",
+                        onclick: function () { s.days = s.days === age.from_days ? 60 : age.from_days; s.page = 1; load(); } },
+                        [el("b", { text: String(age.designs) }), el("span", { text: "waiting " + age.label + " \u00b7 " + age.pieces + (age.pieces === 1 ? " piece" : " pieces") })]);
+                })));
             }
             if (!data.rows.length) { parts.push(emptyState("No slow items", "Everything in stock has sold recently.")); }
             data.rows.forEach(function (row) {
@@ -885,6 +899,7 @@
     }
 
     // ---------------- sales data box
+    function monthName(key) { return when(key + "-01").replace(/^1 /, ""); }
     async function loadSales() {
         var body = document.getElementById("salesBody"), reset = document.getElementById("salesReset");
         try {
@@ -897,7 +912,7 @@
             if (!data.has_data) {
                 body.replaceChildren.apply(body, news.concat([el("div", { text: data.company_pin ? "The shop has registered a Tally company but no sales lines are stored." : "No sales data received yet." })]));
             } else {
-                var months = data.months.map(function (m) { return el("tr", {}, [el("td", { text: m.month }), el("td", { text: String(m.vouchers) }), el("td", { text: String(m.sold) }), el("td", { text: String(m.returned) }), el("td", { text: String(m.net) })]); });
+                var months = data.months.map(function (m) { return el("tr", {}, [el("td", { text: monthName(m.month) }), el("td", { text: String(m.vouchers) }), el("td", { text: String(m.sold) }), el("td", { text: String(m.returned) }), el("td", { text: String(m.net) })]); });
                 body.replaceChildren.apply(body, news.concat([
                     data.last_received_line ? el("div", { id: "salesReceived", text: data.last_received_line }) : el("div", { text: "Last update " + (data.last_sync_ist || "unknown") + "." }),
                     el("div", { text: "The last push covered " + when(data.last_from) + " to " + when(data.last_to) + (data.sales_covered_from ? "; the history reaches back to " + when(data.sales_covered_from) + (data.first_day > data.sales_covered_from ? " (there are no sales before " + when(data.first_day) + ")" : "") : "") + "." }),

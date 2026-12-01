@@ -150,6 +150,12 @@ class Importing(V2Base):
         again = self.preview([["Item", "Quantity", "Ordered on"], [self.a(1), 5, "10/03/2026"]]).get_json()["lines"][0]
         self.assertEqual((again["already_there"], again["open_orders"]), (False, [{"qty": 2, "ordered_on": "2026-03-01"}]))
 
+    def test_a_design_bought_since_the_order_date_is_flagged(self):
+        for n, (qty, ago) in enumerate(((3, 5), (1, 5), (2, 40))):
+            self.sql("INSERT INTO purchase_lines VALUES (?, ?, 'purchase', ?, ?, ?)", (f"p{n:07x}", day(ago), self.a(n + 1).upper(), self.a(n + 1), qty))
+        got = self.preview([["Item", "Quantity", "Ordered on"], [self.a(1), 3, "01/03/2026"], [self.a(2), 4, "01/03/2026"], [self.a(3), 2, "01/03/2026"]]).get_json()["lines"]
+        self.assertEqual([(l["arrived_qty"], l["arrived_on"]) for l in got], [(3, day(5)), (1, day(5)), (0, None)])    # the third was bought before the order
+
     def test_saving_creates_open_orders_with_their_own_dates(self):
         response = self.save([self.line(self.a(1).lower(), 2, "2026-03-01", "2026-03-10", "by phone"), self.line("Something   handmade", 1)])
         self.assertEqual((response.status_code, response.get_json()["imported"]), (200, 2))
