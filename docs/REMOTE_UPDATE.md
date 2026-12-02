@@ -66,7 +66,7 @@ The tool shows what is about to be sent, asks you to type `y`, then asks for you
 
 **Code must be on GitHub's `main` first.** The tool refuses anything else. Pushing to `main` also redeploys the website (about 90 seconds of downtime); sending a shop release does not. Pushing to `main` alone changes nothing at the shop.
 
-**Settings you may change remotely:** `SALES_SYNC`, `SALES_BACKFILL`, `SALES_BACKFILL_DAYS`, `SALES_BACKFILL_EVERY_MINUTES` (1 to 1440), `PURCHASE_SYNC`, `SALES_OLDER_YEARS`, `SALES_INCREMENTAL_MINUTES`, `SALES_NIGHTLY_HOUR`, `SALES_SHOP_HOURS`, `TALLY_EXPORT_INTERVAL` (at least 60), `FEEDER_FULL_REFRESH_HOURS` (1 to 24). The token, the website address, Tally's address and `MACHINE_ROLE` cannot be changed remotely.
+**Settings you may change remotely:** `SALES_SYNC`, `SALES_BACKFILL`, `SALES_BACKFILL_DAYS`, `SALES_BACKFILL_EVERY_MINUTES` (1 to 1440), `PURCHASE_SYNC`, `SALES_OLDER_YEARS`, `SALES_READ_AT` (`HH:MM`, or empty for the interval mode), `SALES_INCREMENTAL_MINUTES`, `SALES_NIGHTLY_HOUR`, `SALES_SHOP_HOURS`, `TALLY_EXPORT_INTERVAL` (at least 60), `FEEDER_FULL_REFRESH_HOURS` (1 to 24). The token, the website address, Tally's address and `MACHINE_ROLE` cannot be changed remotely.
 
 ## Did it work?
 

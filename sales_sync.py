@@ -7,10 +7,13 @@ a hash of the company name. A push covers a whole calendar month (first to last 
 website's lines for those days, so repeating a push changes nothing.
 
 Order of work (at most ONE month is read per cycle; the first cycle after startup does nothing):
-  a. INCREMENTAL  the current month, every SALES_INCREMENTAL_MINUTES (a fresh state counts as due: the first step ever)
+  a. INCREMENTAL  the current month. By default ONCE A DAY, after SALES_READ_AT (19:00, shop PC time): through the day the stock
+                  numbers the feeder sends all day are the live picture, and the sales history catches up in the evening. With
+                  SALES_READ_AT empty it is every SALES_INCREMENTAL_MINUTES instead (a fresh state counts as due: the first step ever)
   b. BACKFILL     one earlier month per step, NEWEST FIRST (last month, the month before, ...), down to the month that contains
                   (today - SALES_BACKFILL_DAYS)
   c. NIGHTLY      the daily re-check: the 2 months before the current one, one per step, once a day after SALES_NIGHTLY_HOUR
+                  (by default the same time as the daily read)
                   (heals edited and deleted vouchers)
 Because history is loaded newest-first, the website always holds ONE unbroken stretch of months that ends with the current month.
 
@@ -55,6 +58,7 @@ SLOW_GAP_MINUTES = 10                 # the least gap once Tally was slow with a
 MAX_PAST_GAP_MINUTES = 240            # the slow guard never stretches that beyond 4 hours
 SLOW_READ_SECONDS, FAST_READ_SECONDS = 15.0, 10.0   # a month read slower than this is slow: the incremental interval doubles
 MAX_QUIET_SECONDS = 2 * 3600          # the current month is read at least this often even when the stock did not move
+DEFAULT_READ_AT = "19:00"             # the sales history is brought up to date once a day after this time
 DEFAULT_SHOP_HOURS = "10:00-19:30"    # Monday to Saturday; earlier months are read slowly inside these hours
 MAX_INTERVAL_MINUTES = 240            # the slow guard never stretches the incremental beyond 4 hours
 MAX_INTERVAL_FACTOR = 64
@@ -68,7 +72,7 @@ LOG_AGAIN_SECONDS = 3600
 
 STATE_KEYS = ("version", "backfill_enabled", "backfill_done", "backfill_cursor", "backfill_floor", "months", "last_incremental_utc",
               "last_nightly_day", "last_past_read_utc", "recheck_left", "company", "website_missing_until_utc", "blocked_until_utc",
-              "fail_streak", "first_line_day")
+              "fail_streak", "first_line_day", "last_read_day")
 _MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 
 
@@ -81,6 +85,7 @@ class SalesSettings:
     nightly_hour: int = 3
     shop_hours: str = DEFAULT_SHOP_HOURS    # "" = the shop never counts as open
     backfill_every_minutes: int = DEFAULT_BACKFILL_EVERY_MINUTES
+    read_at: str = ""                 # "HH:MM": the current month is read once a day after this time; "" = every incremental_minutes
 
     @classmethod
     def from_environment(cls):
@@ -99,10 +104,19 @@ class SalesSettings:
         backfill = os.environ.get("SALES_BACKFILL", "on").strip().lower()
         if backfill not in ("on", "off"):
             backfill = "on"
+        read_at = os.environ.get("SALES_READ_AT")
+        if read_at is None:                  # not set: once a day, unless the owner chose an interval by setting SALES_INCREMENTAL_MINUTES
+            read_at = "" if os.environ.get("SALES_INCREMENTAL_MINUTES", "").strip() else DEFAULT_READ_AT
+        read_at = read_at.strip()
+        if read_at:
+            try:
+                datetime.strptime(read_at, "%H:%M")
+            except ValueError:
+                read_at = DEFAULT_READ_AT
         try:
             nightly = int(float(os.environ.get("SALES_NIGHTLY_HOUR", "").strip()))
         except ValueError:
-            nightly = 3
+            nightly = int(read_at[:2]) if read_at else 3         # the daily re-check follows the daily read
         hours = os.environ.get("SALES_SHOP_HOURS", DEFAULT_SHOP_HOURS).strip()
         try:
             parse_shop_hours(hours)
@@ -114,6 +128,7 @@ class SalesSettings:
             backfill_days=number("SALES_BACKFILL_DAYS", 365, 1, 400),
             incremental_minutes=number("SALES_INCREMENTAL_MINUTES", 30, 1, 1440, too_low_means_default=True),
             nightly_hour=nightly if 0 <= nightly <= 23 else 3,
+            read_at=read_at,
             shop_hours=hours,
             backfill_every_minutes=number("SALES_BACKFILL_EVERY_MINUTES", DEFAULT_BACKFILL_EVERY_MINUTES, 1, 1440))
 
@@ -238,6 +253,7 @@ def _state_is_valid(data):
         "last_incremental_utc": lambda v: v is None or _parse_utc(v) is not None,
         "last_nightly_day": lambda v: v is None or _is_date(v),
         "first_line_day": lambda v: v is None or _is_date(v),
+        "last_read_day": lambda v: v is None or _is_date(v),
         "last_past_read_utc": lambda v: v is None or _parse_utc(v) is not None,
         "recheck_left": lambda v: isinstance(v, list) and all(_is_month(key) for key in v),
         "company": lambda v: v is None or isinstance(v, str),
@@ -297,6 +313,7 @@ class SalesSync:
         self._interval_factor = 1
         self._past_factor = 1                           # the same guard for the gap between earlier months
         self._stock_moved = True                        # the very first current-month read happens at once
+        self._seen_days = None                          # (first, last) voucher day Tally has given since this start (log only)
         self._last_logged = {}
         self._off_logged = False
         self.state = self._load_state()                 # the REAL state: only a real ("on") step ever changes or saves it
@@ -328,7 +345,8 @@ class SalesSync:
                 "backfill_done": not self.settings.backfill_enabled or cursor < floor, "backfill_cursor": month_key(*cursor),
                 "backfill_floor": month_key(*floor), "months": {}, "last_incremental_utc": None, "last_nightly_day": None,
                 "last_past_read_utc": None, "recheck_left": [],
-                "company": None, "website_missing_until_utc": None, "blocked_until_utc": None, "fail_streak": 0, "first_line_day": None}
+                "company": None, "website_missing_until_utc": None, "blocked_until_utc": None, "fail_streak": 0, "first_line_day": None,
+                "last_read_day": None}
 
     def _load_state(self):
         fresh = self._fresh_state()
@@ -403,7 +421,7 @@ class SalesSync:
         if self._paused(now):
             return None
         local = self.clock.local_now()
-        if self._incremental_due(now):
+        if self._incremental_due(now, local):
             label = "incremental"
         elif not self._past_month_allowed(now, local):
             return None
@@ -427,13 +445,15 @@ class SalesSync:
         base = self.settings.incremental_minutes
         return max(base, min(MAX_INTERVAL_MINUTES, base * self._interval_factor))
 
-    def _incremental_due(self, now):
-        """The current month is read when the stock moved since the last read and the interval has passed, or when it has been
-        quiet for MAX_QUIET_SECONDS (never less than the interval itself, which the slow guard may have stretched). The very first
-        read (a fresh state) happens at once."""
+    def _incremental_due(self, now, local=None):
+        """Daily mode (read_at set): the current month is read once a day, after that time; the very first read (a fresh state)
+        happens at once. Interval mode: when the stock moved since the last read and the interval has passed, or when it has been
+        quiet for MAX_QUIET_SECONDS (never less than the interval itself, which the slow guard may have stretched)."""
         last = _parse_utc(self.state["last_incremental_utc"])
         if last is None:
             return True
+        if self.settings.read_at and local is not None:
+            return local.strftime("%H:%M") >= self.settings.read_at and self.state.get("last_read_day") != local.date().isoformat()
         age = (now - last).total_seconds()
         interval = self.interval_minutes() * 60
         return age >= max(MAX_QUIET_SECONDS, interval) or (self._stock_moved and age >= interval)
@@ -535,6 +555,8 @@ class SalesSync:
         if label == "incremental":
             self._stock_moved = False                     # the current month has just been read
             self.state["last_incremental_utc"] = now.isoformat()
+            if not self.settings.read_at or self.clock.local_now().strftime("%H:%M") >= self.settings.read_at:
+                self.state["last_read_day"] = today.isoformat()      # only a read at or after the set time counts as the day's read
         elif label == "nightly":
             self.state["recheck_left"] = self.state["recheck_left"][1:]
             if not self.state["recheck_left"]:
@@ -545,8 +567,28 @@ class SalesSync:
             if cursor < parse_month(self.state["backfill_floor"]):
                 self.state["backfill_done"] = True
                 self.log.info("Sales sync: backfill complete (%d days)", self.settings.backfill_days)
+                self._log_period()
         self._save_state()
         return label
+
+    def _log_period(self):
+        """One log line that says which dates Tally actually gave, next to what the company says it holds. Tally only answers for its
+        own current period (it goes back to the current financial year when the company is reopened), so months that come back empty
+        although the books begin earlier are explained here instead of looking like a fault. Log only: it changes nothing."""
+        seen = self._seen_days
+        try:
+            dates = self.reader.company_dates() or {}
+        except Exception:
+            dates = {}
+        books, last = dates.get("books_from"), dates.get("last_entry")
+        text = "Sales sync: period check: Tally gave %s from %s to %s" % (
+            "vouchers" if self.STREAM == "sales" else "purchases", seen[0] if seen else "(none)", seen[1] if seen else "(none)")
+        if books or last:
+            text += "; the company's books begin %s and its last entry is %s" % (books, last)
+        if seen and books and (seen[0] - books).days > 31:
+            text += ("; the months before %s came back empty, so Tally is showing only part of the company's years (its period). Earlier "
+                     "years need their own company selected in Tally" % seen[0])
+        self.log.info(text)           # the adapter renames "Sales sync" for the purchase stream, so it gets the text itself (no % in it)
 
     def _sync_month(self, label, year, month, now):
         """Reads one calendar month from Tally and pushes it unless it is unchanged. True when the month is dealt with, False when it
@@ -575,6 +617,10 @@ class SalesSync:
         self._note_read_time(read_seconds)
         if label != "incremental":
             self._note_past_read_time(read_seconds)
+        if lines:
+            days = [line["day"] for line in lines]
+            low, high = min(days), max(days)
+            self._seen_days = (low, high) if self._seen_days is None else (min(low, self._seen_days[0]), max(high, self._seen_days[1]))
         digest = fingerprint(lines)
         read_note = "read %.1f s, %.1f MB" % (read_seconds, (stats.get("bytes") or 0) / 1048576.0)     # so a slow Tally shows in the log
         if self.settings.mode == "dryrun":

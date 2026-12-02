@@ -539,11 +539,11 @@ class Reading(unittest.TestCase):
 class SettingsAndUrl(unittest.TestCase):
     def test_defaults_and_limits(self):
         with mock.patch.dict(os.environ, {}, clear=False):
-            for name in ("SALES_SYNC", "SALES_BACKFILL", "SALES_BACKFILL_DAYS", "SALES_INCREMENTAL_MINUTES", "SALES_NIGHTLY_HOUR"):
+            for name in ("SALES_SYNC", "SALES_BACKFILL", "SALES_BACKFILL_DAYS", "SALES_INCREMENTAL_MINUTES", "SALES_NIGHTLY_HOUR", "SALES_READ_AT"):
                 os.environ.pop(name, None)
             s = sales_sync.SalesSettings.from_environment()
-        self.assertEqual((s.mode, s.backfill_enabled, s.backfill_days, s.incremental_minutes, s.nightly_hour),
-                         ("on", True, 365, 30, 3))
+        self.assertEqual((s.mode, s.backfill_enabled, s.backfill_days, s.incremental_minutes, s.nightly_hour, s.read_at),
+                         ("on", True, 365, 30, 19, "19:00"))
         for raw, expected in (("on", True), ("OFF", False), ("invalid", True), ("", True)):
             with mock.patch.dict(os.environ, {"SALES_BACKFILL": raw}):
                 self.assertEqual(sales_sync.SalesSettings.from_environment().backfill_enabled, expected, raw)
@@ -552,6 +552,23 @@ class SettingsAndUrl(unittest.TestCase):
             with mock.patch.dict(os.environ, env):
                 s = sales_sync.SalesSettings.from_environment()
             self.assertIn(expected, (s.backfill_days, s.nightly_hour, s.incremental_minutes), env)
+
+    def test_the_daily_read_time_comes_from_the_environment(self):
+        def settings(**env):
+            with mock.patch.dict(os.environ, env):
+                for name in ("SALES_READ_AT", "SALES_INCREMENTAL_MINUTES", "SALES_NIGHTLY_HOUR"):
+                    if name not in env:
+                        os.environ.pop(name, None)
+                return sales_sync.SalesSettings.from_environment()
+        self.assertEqual(settings().read_at, "19:00")
+        self.assertEqual(settings(SALES_READ_AT="18:30").read_at, "18:30")
+        self.assertEqual(settings(SALES_READ_AT="18:30").nightly_hour, 18)                  # the re-check follows the daily read
+        self.assertEqual(settings(SALES_READ_AT="18:30", SALES_NIGHTLY_HOUR="4").nightly_hour, 4)
+        self.assertEqual(settings(SALES_READ_AT="").read_at, "")                              # empty: every N minutes, as before
+        self.assertEqual(settings(SALES_READ_AT="").nightly_hour, 3)
+        self.assertEqual(settings(SALES_READ_AT="7pm").read_at, "19:00")                      # nonsense falls back to the default
+        self.assertEqual(settings(SALES_INCREMENTAL_MINUTES="45").read_at, "")                # choosing an interval keeps the interval mode
+        self.assertEqual(settings(SALES_INCREMENTAL_MINUTES="45", SALES_READ_AT="19:00").read_at, "19:00")
 
     def test_modes(self):
         for raw, mode in (("on", "on"), ("ON", "on"), ("off", "off"), ("dryrun", "dryrun"), ("DryRun", "dryrun"), ("nonsense", "on"), ("", "on")):
@@ -572,6 +589,57 @@ class SettingsAndUrl(unittest.TestCase):
         self.assertEqual(sales_sync.month_bounds(2028, 2)[1], date(2028, 2, 29))
         self.assertEqual(sales_sync.month_bounds(2026, 12)[1], date(2026, 12, 31))
         self.assertEqual(sales_sync.parse_month(sales_sync.month_key(2026, 3)), (2026, 3))
+
+
+class DailyRead(TempState):
+    """From 14:30 (India) on: the sales history is read once a day after 19:00, however often the stock moves."""
+
+    def sync(self):
+        reader, pusher = StubReader(self.clock), Pusher()
+        sync = make_sync(self.state_path, reader, pusher, self.clock, read_at="19:00", backfill_enabled=False, nightly_hour=23)
+        return sync, reader
+
+    def test_one_read_a_day_after_the_set_time_and_none_before(self):
+        sync, reader = self.sync()
+        self.assertIsNone(sync.step())                                    # the first cycle after a start does nothing
+        self.assertEqual(sync.step(stock_changed=True), "incremental")      # a fresh state is brought up to date at once, even at 14:30
+        for _ in range(4):
+            self.clock.advance(1800)                                        # 15:00 to 16:30, the stock moves all the time
+            self.assertIsNone(sync.step(stock_changed=True))
+        self.clock.advance(3 * 3600)                                        # 19:30
+        self.assertEqual(sync.step(stock_changed=True), "incremental")
+        for _ in range(3):
+            self.clock.advance(1800)
+            self.assertIsNone(sync.step(stock_changed=True))                # only once that evening
+        self.clock.advance(12 * 3600)                                       # the next morning
+        self.assertIsNone(sync.step(stock_changed=True))
+        self.clock.advance(12 * 3600)                                       # the next evening
+        self.assertEqual(sync.step(stock_changed=True), "incremental")
+        self.assertEqual(len(reader.calls), 3)
+
+    def test_a_failed_evening_read_is_tried_again_that_evening(self):
+        sync, reader = self.sync()
+        sync.step(); sync.step()
+        self.clock.advance(5 * 3600)                                        # 19:30
+        import tally_sales
+        reader.error = tally_sales.TallyUnreachable("busy")
+        sync.step()
+        self.assertNotEqual(sync.state["last_read_day"], self.clock.local_now().date().isoformat())
+        reader.error = None
+        for _ in range(80):                                                 # the failure backoff passes
+            self.clock.advance(60)
+            if sync.step() == "incremental":
+                break
+        else:
+            self.fail("the evening read was never retried")
+        self.assertEqual(sync.state["last_read_day"], self.clock.local_now().date().isoformat())
+
+    def test_the_interval_mode_still_works_when_the_time_is_empty(self):
+        reader, pusher = StubReader(self.clock), Pusher()
+        sync = make_sync(self.state_path, reader, pusher, self.clock, read_at="", backfill_enabled=False, nightly_hour=23)
+        sync.step(); sync.step()
+        self.clock.advance(31 * 60)
+        self.assertEqual(sync.step(stock_changed=True), "incremental")
 
 
 class StateFile(TempState):
@@ -682,6 +750,30 @@ class Scheduling(TempState):
         self.assertEqual(pusher.months(), ["2026-03", "2026-02", "2026-01", "2025-12"])        # one unbroken stretch that ends with this month
         self.assertEqual(pusher.ranges()[-1], (date(2025, 12, 1), date(2025, 12, 31)))
         self.assertEqual(sum("backfill complete (100 days)" in m for m in log.records), 1)
+
+    def test_when_history_ends_one_line_says_which_dates_tally_gave_and_what_the_company_holds(self):
+        class WithDates(StubReader):
+            def company_dates(self):
+                return {"name": "X", "books_from": date(2025, 1, 1), "last_entry": date(2026, 3, 20)}
+        empty = {"2026-02": [], "2026-01": [], "2025-12": []}             # Tally's period starts later than the books do
+        reader, pusher = WithDates(self.clock, lines=empty), Pusher()
+        sync = make_sync(self.state_path, reader, pusher, self.clock, incremental_minutes=100000)
+        sync.state["last_nightly_day"] = TODAY.isoformat()
+        with LogCapture() as log:
+            self.run_cycles(sync, 30)
+        notes = [m for m in log.records if "period check" in m]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("books begin 2025-01-01", notes[0])
+        self.assertIn("came back empty", notes[0])
+        self.assertNotIn("Stub Company", notes[0])
+        # a reader that cannot answer the question changes nothing but the wording
+        quiet, state_two = StubReader(self.clock), os.path.join(self.dir, "second_state.json")
+        second = make_sync(state_two, quiet, Pusher(), self.clock, incremental_minutes=100000)
+        second.state["last_nightly_day"] = TODAY.isoformat()
+        with LogCapture() as log:
+            self.run_cycles(second, 30)
+        self.assertTrue(second.state["backfill_done"])
+        self.assertEqual(sum("period check" in m for m in log.records), 1)
 
     def test_history_loads_every_cycle_and_rechecks_are_at_least_two_cycles_apart(self):
         reader, pusher = StubReader(self.clock), Pusher()

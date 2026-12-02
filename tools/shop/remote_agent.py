@@ -50,6 +50,7 @@ SETTINGS = {
     "SALES_OLDER_YEARS": r"on|off",
     "SALES_INCREMENTAL_MINUTES": r"[1-9]\d{0,3}",
     "SALES_NIGHTLY_HOUR": r"\d|1\d|2[0-3]",
+    "SALES_READ_AT": r"|([01]\d|2[0-3]):[0-5]\d",
     "SALES_SHOP_HOURS": r"|([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d",
     "TALLY_EXPORT_INTERVAL": r"[6-9]\d|[1-9]\d{2,3}",
     "FEEDER_FULL_REFRESH_HOURS": r"[1-9]|1\d|2[0-4]",

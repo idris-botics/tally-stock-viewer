@@ -30,9 +30,10 @@ Tally hands over the whole slip when it answers (party names and amounts include
 | `SALES_SYNC` | `on` | `on`, `off` (nothing happens, Tally is never asked) or `dryrun` (reads Tally and logs what it would send, sends nothing, saves nothing) |
 | `SALES_BACKFILL` | `on` | `on` loads the past history, slowly; `off` skips it but still syncs the current month and the daily re-check of the two months before it. Switching it off and on again starts the history again from last month. The shop updater asks for this choice on first use. |
 | `SALES_BACKFILL_DAYS` | `365` | how far back history goes (1 to 400) |
-| `SALES_INCREMENTAL_MINUTES` | `30` | how often the current month is re-read |
-| `SALES_NIGHTLY_HOUR` | `3` | hour (0 to 23, shop PC time) after which the daily re-check is due |
-| `SALES_SHOP_HOURS` | `10:00-19:30` | when the shop is open (Monday to Saturday, shop PC time; Sunday counts as closed). It slows only the daily re-check (and a history gap you set yourself). Leave it empty (`SALES_SHOP_HOURS=`) and the shop never counts as open. The current month is read whenever the stock moved |
+| `SALES_READ_AT` | `19:00` | the time (shop PC time) after which the sales history is brought up to date, **once a day**: the current month is read, then the earlier months are re-checked. Through the day the stock numbers (sent all day) are the live picture. Leave it empty (`SALES_READ_AT=`) to read the current month every `SALES_INCREMENTAL_MINUTES` instead. Setting `SALES_INCREMENTAL_MINUTES` without `SALES_READ_AT` also means "every N minutes" |
+| `SALES_INCREMENTAL_MINUTES` | `30` | only when `SALES_READ_AT` is empty: how often the current month is re-read |
+| `SALES_NIGHTLY_HOUR` | same hour as `SALES_READ_AT` (`3` when that is empty) | hour (0 to 23, shop PC time) after which the daily re-check is due |
+| `SALES_SHOP_HOURS` | `10:00-19:30` | when the shop is open (Monday to Saturday, shop PC time; Sunday counts as closed). It slows only the daily re-check (and a history gap you set yourself). Leave it empty (`SALES_SHOP_HOURS=`) and the shop never counts as open. The current month is read once a day after `SALES_READ_AT` (in the interval mode: whenever the stock moved) |
 | `SALES_BACKFILL_EVERY_MINUTES` | `2` | while the history is loading: the least minutes between two past months in shop hours (1 to 1440). With the default, one is read every feeder cycle. `30` or `60` is much gentler |
 | `PURCHASE_SYNC` | `on` | `on`, `off` or `dryrun`: the same for purchases and debit notes (what came in). `SALES_SYNC=off` switches them off too |
 | `SALES_OLDER_YEARS` | `on` | send an older year's history while its company is selected in Tally (below). `off` only pauses the stock while it is selected |
