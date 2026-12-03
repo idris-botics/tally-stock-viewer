@@ -543,7 +543,7 @@ class SettingsAndUrl(unittest.TestCase):
                 os.environ.pop(name, None)
             s = sales_sync.SalesSettings.from_environment()
         self.assertEqual((s.mode, s.backfill_enabled, s.backfill_days, s.incremental_minutes, s.nightly_hour, s.read_at),
-                         ("on", True, 365, 30, 19, "19:00"))
+                         ("on", True, 365, 30, 0, "00:00"))
         for raw, expected in (("on", True), ("OFF", False), ("invalid", True), ("", True)):
             with mock.patch.dict(os.environ, {"SALES_BACKFILL": raw}):
                 self.assertEqual(sales_sync.SalesSettings.from_environment().backfill_enabled, expected, raw)
@@ -560,13 +560,13 @@ class SettingsAndUrl(unittest.TestCase):
                     if name not in env:
                         os.environ.pop(name, None)
                 return sales_sync.SalesSettings.from_environment()
-        self.assertEqual(settings().read_at, "19:00")
+        self.assertEqual(settings().read_at, "00:00")                                         # by default: the first cycle of each new day
         self.assertEqual(settings(SALES_READ_AT="18:30").read_at, "18:30")
         self.assertEqual(settings(SALES_READ_AT="18:30").nightly_hour, 18)                  # the re-check follows the daily read
         self.assertEqual(settings(SALES_READ_AT="18:30", SALES_NIGHTLY_HOUR="4").nightly_hour, 4)
         self.assertEqual(settings(SALES_READ_AT="").read_at, "")                              # empty: every N minutes, as before
         self.assertEqual(settings(SALES_READ_AT="").nightly_hour, 3)
-        self.assertEqual(settings(SALES_READ_AT="7pm").read_at, "19:00")                      # nonsense falls back to the default
+        self.assertEqual(settings(SALES_READ_AT="7pm").read_at, "00:00")                      # nonsense falls back to the default
         self.assertEqual(settings(SALES_INCREMENTAL_MINUTES="45").read_at, "")                # choosing an interval keeps the interval mode
         self.assertEqual(settings(SALES_INCREMENTAL_MINUTES="45", SALES_READ_AT="19:00").read_at, "19:00")
 
@@ -617,6 +617,20 @@ class DailyRead(TempState):
         self.assertEqual(sync.step(stock_changed=True), "incremental")
         self.assertEqual(len(reader.calls), 3)
 
+    def test_by_default_the_history_is_read_when_tally_first_answers_on_a_new_day(self):
+        reader, pusher = StubReader(self.clock), Pusher()
+        sync = make_sync(self.state_path, reader, pusher, self.clock, read_at="00:00", backfill_enabled=False, nightly_hour=23)
+        sync.step()
+        self.assertEqual(sync.step(stock_changed=True), "incremental")             # the very first read, at 14:30
+        for _ in range(6):
+            self.clock.advance(3600)                                                # through the afternoon and evening: nothing
+            self.assertIsNone(sync.step(stock_changed=True))
+        self.clock.advance(11 * 3600)                                               # 08:30 next morning: Tally has just been opened
+        self.assertEqual(sync.step(stock_changed=True), "incremental")
+        self.clock.advance(1800)
+        self.assertIsNone(sync.step(stock_changed=True))                            # once that day
+        self.assertEqual(sync.state["last_read_day"], self.clock.local_now().date().isoformat())
+
     def test_a_failed_evening_read_is_tried_again_that_evening(self):
         sync, reader = self.sync()
         sync.step(); sync.step()
@@ -640,6 +654,117 @@ class DailyRead(TempState):
         sync.step(); sync.step()
         self.clock.advance(31 * 60)
         self.assertEqual(sync.step(stock_changed=True), "incremental")
+
+
+class PeriodReader(StubReader):
+    """A reader that also says which period Tally is showing, and only gives vouchers inside it (like the real one)."""
+
+    def __init__(self, clock, period, **kwargs):
+        super().__init__(clock, **kwargs)
+        self.shown, self.asked = period, 0
+
+    def period(self):
+        self.asked += 1
+        if isinstance(self.shown, Exception):
+            raise self.shown
+        return self.shown
+
+    def fetch_month(self, year, month):
+        lines, stats = super().fetch_month(year, month)
+        if isinstance(self.shown, tuple):
+            lines = [line for line in lines if self.shown[0] <= line["day"] <= self.shown[1]]
+        return lines, stats
+
+
+class GatewayPeriod(TempState):
+    """The period set with F2 on the Tally Gateway decides which vouchers any program can see."""
+
+    def sync(self, shown):
+        reader, pusher = PeriodReader(self.clock, shown), Pusher()
+        sync = make_sync(self.state_path, reader, pusher, self.clock, incremental_minutes=100000)
+        sync.state["last_nightly_day"] = TODAY.isoformat()
+        return sync, reader, pusher
+
+    def test_months_before_the_period_are_not_pushed_as_empty(self):
+        sync, reader, pusher = self.sync((date(2026, 2, 1), date(2027, 3, 31)))
+        with LogCapture() as log:
+            self.run_cycles(sync, 30)
+        self.assertTrue(sync.state["backfill_done"])
+        self.assertEqual(sorted(set(pusher.months())), ["2026-02", "2026-03"])             # December and January were not replaced by nothing
+        self.assertEqual(sum("Tally is showing the period 2026-02-01 to 2027-03-31" in m for m in log.records), 1)
+
+    def test_a_widened_period_loads_the_earlier_months_once(self):
+        sync, reader, pusher = self.sync((date(2026, 2, 1), date(2027, 3, 31)))
+        self.run_cycles(sync, 30)
+        before = len(pusher.calls)
+        reader.shown = (date(2025, 6, 1), date(2027, 3, 31))                                # somebody sets F2 on the Gateway
+        with LogCapture() as log:
+            self.run_cycles(sync, 60)
+        months = sorted(set(pusher.months()))
+        for expected in ("2025-06", "2025-07", "2025-12", "2026-01"):
+            self.assertIn(expected, months)
+        self.assertTrue(sync.state["backfill_done"])
+        self.assertEqual(sync.state["backfill_floor"], "2025-06")
+        self.assertEqual(sum("period now reaches back to 2025-06" in m for m in log.records), 1)
+        after = len(pusher.calls)
+        reader.calls.clear()
+        self.run_cycles(sync, 60)                                                            # nothing is loaded again and again
+        self.assertEqual([c for c in reader.calls if c[0] * 12 + c[1] < 2026 * 12 + 3 - 1], [])
+        self.assertGreater(after, before)
+
+    def test_a_period_that_goes_back_to_normal_wipes_nothing(self):
+        sync, reader, pusher = self.sync((date(2025, 6, 1), date(2027, 3, 31)))
+        self.run_cycles(sync, 80)
+        self.assertIn("2025-12", pusher.months())
+        pushed = len(pusher.calls)
+        reader.shown = (date(2026, 2, 1), date(2027, 3, 31))                                # Tally was restarted: back to the current year
+        sync.state["last_nightly_day"] = None
+        self.clock.advance(4 * 3600)
+        self.run_cycles(sync, 30)
+        later = pusher.calls[pushed:]
+        self.assertTrue(all(c["lines"] for c in later if c["from"] < "2026-02-01"), "no old month was replaced by an empty one")
+
+    def test_a_failing_or_unreadable_answer_changes_nothing(self):
+        for shown in (None, tally_sales.TallyReadError("no")):
+            if os.path.exists(self.state_path):
+                os.remove(self.state_path)                                                   # each case starts from nothing
+            sync, reader, pusher = self.sync(shown)
+            self.run_cycles(sync, 30)
+            self.assertTrue(sync.state["backfill_done"])
+            self.assertGreaterEqual(len(set(pusher.months())), 4, shown)
+        sync, reader, pusher = self.sync(None)
+        sync.reader.period = None                                                            # a reader without the question (older code)
+        self.run_cycles(sync, 10)
+
+    def test_the_question_is_asked_every_fifteen_minutes_at_most(self):
+        sync, reader, pusher = self.sync((date(2025, 6, 1), date(2027, 3, 31)))
+        self.run_cycles(sync, 20)                                                            # 20 cycles of 3 minutes: one hour
+        self.assertLessEqual(reader.asked, 5)
+
+
+class PeriodQuestion(unittest.TestCase):
+    def test_every_spelling_of_a_date_is_understood(self):
+        for text in ("20260401", "1-Apr-2026", "01-Apr-2026", "1-Apr-26", "01-04-2026"):
+            self.assertEqual(tally_sales._tally_date(text), date(2026, 4, 1), text)
+        for text in ("", None, "soon", "2026-04-01x"):
+            self.assertIsNone(tally_sales._tally_date(text))
+
+    def test_the_answer_is_read_and_a_missing_or_wrong_one_means_unknown(self):
+        def answer(first, last):
+            return ("<ENVELOPE><BODY><DATA><COLLECTION><COMPANY NAME=\"X\"><NAME>X</NAME><SALESSYNCCURRENT>X</SALESSYNCCURRENT>"
+                    f"<SALESSYNCPERIODFROM>{first}</SALESSYNCPERIODFROM><SALESSYNCPERIODTO>{last}</SALESSYNCPERIODTO></COMPANY>"
+                    "</COLLECTION></DATA></BODY></ENVELOPE>")
+        self.assertEqual(tally_sales.parse_period(answer("1-Apr-2026", "31-Mar-2027")), (date(2026, 4, 1), date(2027, 3, 31)))
+        self.assertIsNone(tally_sales.parse_period(answer("", "")))
+        self.assertIsNone(tally_sales.parse_period(answer("20270401", "20260331")))          # the wrong way round
+        self.assertIsNone(tally_sales.parse_period("<ENVELOPE></ENVELOPE>"))
+
+    def test_the_request_names_no_company_and_asks_only_for_the_period(self):
+        request = tally_sales.build_period_request()
+        self.assertNotIn("SVCURRENTCOMPANY", request.upper())
+        self.assertIn("##SVFromDate", request)
+        self.assertIn("##SVToDate", request)
+        self.assertIn("<TALLYREQUEST>Export</TALLYREQUEST>", request)
 
 
 class StateFile(TempState):

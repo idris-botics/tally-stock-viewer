@@ -7,9 +7,11 @@ a hash of the company name. A push covers a whole calendar month (first to last 
 website's lines for those days, so repeating a push changes nothing.
 
 Order of work (at most ONE month is read per cycle; the first cycle after startup does nothing):
-  a. INCREMENTAL  the current month. By default ONCE A DAY, after SALES_READ_AT (19:00, shop PC time): through the day the stock
-                  numbers the feeder sends all day are the live picture, and the sales history catches up in the evening. With
-                  SALES_READ_AT empty it is every SALES_INCREMENTAL_MINUTES instead (a fresh state counts as due: the first step ever)
+  a. INCREMENTAL  the current month. By default ONCE A DAY, at the first cycle of each new day in which Tally answers (so when
+                  Tally is opened in the morning, and yesterday's sales are all in): through the day the stock numbers the feeder
+                  sends all day are the live picture, and the sales history catches up the next morning. SALES_READ_AT=HH:MM waits
+                  for that time of day instead. With SALES_READ_AT empty it is every SALES_INCREMENTAL_MINUTES (a fresh state counts
+                  as due: the first step ever)
   b. BACKFILL     one earlier month per step, NEWEST FIRST (last month, the month before, ...), down to the month that contains
                   (today - SALES_BACKFILL_DAYS)
   c. NIGHTLY      the daily re-check: the 2 months before the current one, one per step, once a day after SALES_NIGHTLY_HOUR
@@ -48,6 +50,8 @@ logger = logging.getLogger("feeder")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "data", "sales_sync_state.json")
 PURCHASE_STATE_PATH = os.path.join(BASE_DIR, "data", "purchase_sync_state.json")
+PERIOD_CHECK_MINUTES = 15             # how often Tally is asked which period it is showing (a very small question)
+MAX_HISTORY_MONTHS = 60               # a widened Tally period never makes the history reach back further than this
 STATE_VERSION = 2
 
 RECHECK_MONTHS = 2                    # the daily re-check reads this many months before the current one
@@ -58,7 +62,7 @@ SLOW_GAP_MINUTES = 10                 # the least gap once Tally was slow with a
 MAX_PAST_GAP_MINUTES = 240            # the slow guard never stretches that beyond 4 hours
 SLOW_READ_SECONDS, FAST_READ_SECONDS = 15.0, 10.0   # a month read slower than this is slow: the incremental interval doubles
 MAX_QUIET_SECONDS = 2 * 3600          # the current month is read at least this often even when the stock did not move
-DEFAULT_READ_AT = "19:00"             # the sales history is brought up to date once a day after this time
+DEFAULT_READ_AT = "00:00"             # the sales history is brought up to date once a day, from this time on: "00:00" = when Tally first answers on a new day
 DEFAULT_SHOP_HOURS = "10:00-19:30"    # Monday to Saturday; earlier months are read slowly inside these hours
 MAX_INTERVAL_MINUTES = 240            # the slow guard never stretches the incremental beyond 4 hours
 MAX_INTERVAL_FACTOR = 64
@@ -314,6 +318,8 @@ class SalesSync:
         self._past_factor = 1                           # the same guard for the gap between earlier months
         self._stock_moved = True                        # the very first current-month read happens at once
         self._seen_days = None                          # (first, last) voucher day Tally has given since this start (log only)
+        self._period = None                             # (first, last) day of the period Tally is showing, when it said so
+        self._period_asked = None
         self._last_logged = {}
         self._off_logged = False
         self.state = self._load_state()                 # the REAL state: only a real ("on") step ever changes or saves it
@@ -421,6 +427,7 @@ class SalesSync:
         if self._paused(now):
             return None
         local = self.clock.local_now()
+        self._check_period(local.date())
         if self._incremental_due(now, local):
             label = "incremental"
         elif not self._past_month_allowed(now, local):
@@ -432,6 +439,45 @@ class SalesSync:
         else:
             return None
         return self._run(label, now, local.date())
+
+    def _check_period(self, today):
+        """Asks Tally which period it is showing (the one set with F2 on the Gateway), at most every PERIOD_CHECK_MINUTES. Tally only
+        gives vouchers inside that period, so: a change is logged, and when it now reaches back further than the history loaded so far
+        (somebody widened it) the earlier months are loaded too. A failed or unreadable answer changes nothing."""
+        ask = getattr(self.reader, "period", None)
+        if ask is None:
+            return
+        moment = self.clock.monotonic()
+        if self._period_asked is not None and 0 <= moment - self._period_asked < PERIOD_CHECK_MINUTES * 60:
+            return
+        self._period_asked = moment
+        try:
+            period = ask()
+        except Exception:
+            return
+        if not period:
+            return
+        if period != self._period:
+            was = "" if self._period is None else " (it was %s to %s)" % self._period
+            self.log.info("Sales sync: Tally is showing the period %s to %s%s", period[0], period[1], was)
+            self._period = period
+        self._reopen_history(period[0], today)
+
+    def _reopen_history(self, first_day, today):
+        """History that was loaded under a narrower period is loaded again for the months the period now reaches."""
+        if not self.settings.backfill_enabled or not self.state["backfill_done"]:
+            return
+        wanted = (first_day.year, first_day.month)
+        limit = today.year * 12 + today.month - 1 - MAX_HISTORY_MONTHS
+        wanted = max(wanted, (limit // 12, limit % 12 + 1))
+        if wanted >= parse_month(self.state["backfill_floor"]):
+            return
+        empty = fingerprint([])
+        loaded = sorted(key for key, entry in self.state["months"].items() if entry["fingerprint"] != empty)
+        start = parse_month(loaded[0]) if loaded else (today.year, today.month)
+        self.state.update(backfill_floor=month_key(*wanted), backfill_cursor=month_key(*previous_month(*start)), backfill_done=False)
+        self.log.info("Sales sync: Tally's period now reaches back to %s; loading the earlier months", month_key(*wanted))
+        self._save_state()
 
     def _paused(self, now):
         for key in ("website_missing_until_utc", "blocked_until_utc"):
@@ -621,6 +667,10 @@ class SalesSync:
             days = [line["day"] for line in lines]
             low, high = min(days), max(days)
             self._seen_days = (low, high) if self._seen_days is None else (min(low, self._seen_days[0]), max(high, self._seen_days[1]))
+        if not lines and self._period is not None and last_day < self._period[0]:
+            self._log_limited("outside", "Sales sync: %s is before the period Tally is showing (%s to %s); nothing is sent for it",
+                              key, self._period[0], self._period[1])
+            return True                      # an empty answer for a month Tally cannot see says nothing: never replace stored days with it
         digest = fingerprint(lines)
         read_note = "read %.1f s, %.1f MB" % (read_seconds, (stats.get("bytes") or 0) / 1048576.0)     # so a slow Tally shows in the log
         if self.settings.mode == "dryrun":

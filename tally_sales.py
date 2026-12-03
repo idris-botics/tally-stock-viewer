@@ -50,6 +50,7 @@ STREAMS = {
                   "computes": (("IsPurchaseFlag", "$$IsPurchase"), ("IsDebitNoteFlag", "$$IsDebitNote"))},
 }
 COMPANY_DATES_COLLECTION = "Sales Sync Company Dates"
+PERIOD_COLLECTION = "Sales Sync Period"
 
 
 class TallyReadError(Exception):
@@ -256,10 +257,14 @@ def build_company_dates_request():
 
 
 def _tally_date(text):
-    try:
-        return datetime.strptime((text or "").strip(), "%Y%m%d").date()
-    except ValueError:
-        return None
+    """A date as Tally writes it: 20260401, or 1-Apr-2026 / 1-Apr-26 / 01-04-2026 (None for anything else)."""
+    text = (text or "").strip()
+    for pattern in ("%Y%m%d", "%d-%b-%Y", "%d-%b-%y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(text, pattern).date()
+        except ValueError:
+            continue
+    return None
 
 
 def parse_company_dates(xml_text):
@@ -275,6 +280,31 @@ def parse_company_dates(xml_text):
         if selected and name == selected:
             return {"name": selected, "books_from": _tally_date(company.findtext("BOOKSFROM")),
                     "last_entry": _tally_date(company.findtext("ENDINGAT"))}
+    return None
+
+
+def build_period_request():
+    """The period Tally is showing (the one set with F2 on the Gateway): the dates of ##SVFromDate and ##SVToDate. Voucher reads only
+    see this period, whatever the company holds."""
+    collection = (
+        f'<COLLECTION NAME="{PERIOD_COLLECTION}" ISMODIFY="No"><TYPE>Company</TYPE><NATIVEMETHOD>Name</NATIVEMETHOD>'
+        "<COMPUTE>SalesSyncCurrent : $$CurrentCompany</COMPUTE>"
+        "<COMPUTE>SalesSyncPeriodFrom : ##SVFromDate</COMPUTE><COMPUTE>SalesSyncPeriodTo : ##SVToDate</COMPUTE></COLLECTION>")
+    return _envelope(PERIOD_COLLECTION, collection)
+
+
+def parse_period(xml_text):
+    """(first day, last day) of the period Tally is showing, or None when Tally does not say (or says something unreadable)."""
+    try:
+        root = ET.fromstring(_prepare(xml_text))
+    except ET.ParseError as exc:
+        raise TallyReadError("Tally's answer is not readable XML") from exc
+    for company in root.iter("COMPANY"):
+        selected = (company.findtext("SALESSYNCCURRENT") or "").strip()
+        name = (company.attrib.get("NAME") or company.findtext("NAME") or "").strip()
+        if selected and name == selected:
+            first, last = _tally_date(company.findtext("SALESSYNCPERIODFROM")), _tally_date(company.findtext("SALESSYNCPERIODTO"))
+            return (first, last) if first and last and first <= last else None
     return None
 
 
@@ -336,6 +366,10 @@ class TallyReader:
             raise
         except TallyReadError:
             return None
+
+    def period(self):
+        """(first day, last day) of the period Tally is showing, or None (see parse_period)."""
+        return parse_period(self._post(build_period_request(), self.company_timeout)[0])
 
     def company_dates(self):
         """The selected company's name, when its books begin and its last entry (see parse_company_dates), or None."""
