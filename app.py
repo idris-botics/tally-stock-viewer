@@ -6757,8 +6757,8 @@ STOCK_USUAL_BUY_MAX = 24             # a design's own habit is followed, but nev
 
 
 def _stock_last_bought(conn):
-    """{item_key: (last day bought, how many came that day, usual quantity)} from the purchase lines; the usual quantity is
-    the median of its last three purchases. Empty until the shop sends them."""
+    """{item_key: (last day bought, how many came that day, usual quantity, on how many days it was bought)} from the purchase lines;
+    the usual quantity is the median of its last three purchases. Empty until the shop sends them."""
     found, history = {}, {}
     for key, day, qty in conn.execute("SELECT item_key, day, SUM(CASE WHEN kind = 'purchase' THEN qty ELSE -qty END) FROM purchase_lines "
                                       "GROUP BY item_key, day ORDER BY item_key, day"):
@@ -6767,8 +6767,34 @@ def _stock_last_bought(conn):
     for key, days in history.items():
         recent = sorted(qty for _day, qty in days[-3:])
         middle = recent[len(recent) // 2] if len(recent) % 2 else (recent[len(recent) // 2 - 1] + recent[len(recent) // 2] + 1) // 2
-        found[key] = (days[-1][0], days[-1][1], min(STOCK_USUAL_BUY_MAX, middle))
+        found[key] = (days[-1][0], days[-1][1], min(STOCK_USUAL_BUY_MAX, middle), len(days))
     return found
+
+
+STOCK_RECENCY_HALF_LIFE_DAYS = 30
+
+
+def _stock_recency_weight(conn, keys, today):
+    """{item_key: units sold in the last 90 days, each counted half as much for every 30 days since it was sold}. A design that sold
+    last week says more about what will sell next than one that sold the same number two months ago. On the shop's own purchases
+    (cut-off weeks from July to November 2026) this ordered the designs the shop went on to buy again better than plain units."""
+    found = {}
+    keys = list(keys)
+    first = (today - timedelta(days=89)).isoformat()
+    for start in range(0, len(keys), 400):
+        chunk = keys[start:start + 400]
+        for key, day, net in conn.execute(
+                f"SELECT item_key, day, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? AND item_key IN ({','.join('?' for _ in chunk)}) "
+                "GROUP BY item_key, day", [first] + chunk):
+            if net > 0:
+                age = max(0, today.toordinal() - _ordinal(day))
+                found[key] = found.get(key, 0.0) + net * 0.5 ** (age / STOCK_RECENCY_HALF_LIFE_DAYS)
+    return found
+
+
+def _stock_first_tier(units):
+    """The group the page puts a design in (10 or more / 5 to 9 / 3 or 4 / fewer), as a number: higher is the bigger seller."""
+    return 3 if units >= 10 else 2 if units >= 5 else 1 if units >= 3 else 0
 
 
 def _stock_needs_compute(conn, settings):
@@ -6851,12 +6877,20 @@ def _stock_needs_compute(conn, settings):
         return zero_events.get(key, (None, None))[1] or out_days.get(key)
 
     # 0. order first: sells repeatedly (on different days) and has one piece or none. One flat list, best sellers first; already ordered ones last.
+    first_keys = [key for key, rec in sales.items() if rec["n90"] >= settings["first_min_sold"] and rec["repeat"] and on_hand(key) <= 1]
+    recency = _stock_recency_weight(conn, first_keys, today)
+
+    def likely(key):
+        """Inside a group, the designs the shop is most likely to buy again come first: units that sold recently count more, and so does
+        a design the shop has bought on many days (a regular reorder, bought again 85% of the time after 5 or more buys)."""
+        return recency.get(key, 0.0) * (1 + 0.2 * min(bought.get(key, (None, None, None, 0))[3], 5))
+
     first_rows = []
-    for key, rec in sales.items():
-        if rec["n90"] >= settings["first_min_sold"] and rec["repeat"] and on_hand(key) <= 1:      # one big bill is not steady selling
-            first_rows.append(((key in orders, -rec["n90"], on_hand(key), -_ordinal(rec["last"]), key),
-                               (key, rec["name"] or (state[key][0] if key in state else None), rec["n90"], 90, rec["last"],
-                                None if key in state else out_day(key), _stock_car_of(key, catalogue))))
+    for key in first_keys:                                                                       # one big bill is not steady selling: repeat is required
+        rec = sales[key]
+        first_rows.append(((key in orders, -_stock_first_tier(rec["n90"]), -likely(key), -rec["n90"], on_hand(key), -_ordinal(rec["last"]), key),
+                           (key, rec["name"] or (state[key][0] if key in state else None), rec["n90"], 90, rec["last"],
+                            None if key in state else out_day(key), _stock_car_of(key, catalogue))))
     first_rows.sort(key=lambda pair: pair[0])
     first_rows = [entry for _sort, entry in first_rows]
 

@@ -14,6 +14,10 @@ class OrderFirst(V2Base):
         self.sale(name, units - 1, days_ago)
         self.sale(name, 1, days_ago + 1)
 
+    def buy(self, name, qty, days_ago):
+        self.counter += 1
+        self.sql("INSERT INTO purchase_lines VALUES (?, ?, 'purchase', ?, ?, ?)", (f"p{self.counter:07x}", day(days_ago), name.upper(), name, qty))
+
     def test_it_needs_repeated_sales_and_one_piece_or_none(self):
         self.repeat(self.a(1), 3, 10)                                            # none left, sold 3: listed
         self.repeat(self.a(2), 3, 10); self.in_stock(self.a(2), 1)               # one left: listed
@@ -31,14 +35,36 @@ class OrderFirst(V2Base):
         self.repeat(self.a(2), 4, 10)
         self.repeat(self.a(1, "CARB"), 8, 10)
         self.repeat(self.a(2, "CARB"), 4, 2); self.in_stock(self.a(2, "CARB"), 1)  # same sales as CARA 2, but one is left
-        self.assertEqual(self.names(self.get("first")), [self.a(1), self.a(1, "CARB"), self.a(2), self.a(2, "CARB")])
+        self.assertEqual(self.names(self.get("first")), [self.a(1), self.a(1, "CARB"), self.a(2, "CARB"), self.a(2)])    # equal sales: the recent one first
         self.sql("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-19T05:00:00')",
                  (self.a(1).upper(), self.a(1)))
         self.app_module._stock_mgmt_cache_clear()
         rows = self.get("first")["rows"]
-        self.assertEqual([r["item_name"] for r in rows], [self.a(1, "CARB"), self.a(2), self.a(2, "CARB"), self.a(1)])
+        self.assertEqual([r["item_name"] for r in rows], [self.a(1, "CARB"), self.a(2, "CARB"), self.a(2), self.a(1)])
         self.assertIsNotNone(rows[-1]["open_order"])
-        self.assertEqual([r["car"] for r in rows], ["CARB", "CARA", "CARB", "CARA"])
+        self.assertEqual([r["car"] for r in rows], ["CARB", "CARB", "CARA", "CARA"])
+
+    def test_inside_a_group_recent_sales_count_more_than_old_ones(self):
+        self.repeat(self.a(1), 5, 80)                                            # five units, all more than 80 days ago
+        self.repeat(self.a(2), 5, 3)                                             # five units, this week
+        self.repeat(self.a(3), 12, 85)                                           # a bigger seller, long ago: still in the bigger group
+        self.assertEqual(self.names(self.get("first")), [self.a(3), self.a(2), self.a(1)])
+
+    def test_designs_the_shop_reorders_often_come_first_when_sales_are_equal(self):
+        for n in (1, 2):
+            self.repeat(self.a(n), 5, 10)
+        self.sale("FIRST", 1, 199); self.buy("FIRST", 1, 199)
+        for days_ago in (150, 120, 90, 60, 30, 20):                              # bought on six different days
+            self.buy(self.a(2), 6, days_ago)
+        self.buy(self.a(1), 6, 40)                                               # bought once
+        self.app_module._stock_mgmt_cache_clear()
+        self.assertEqual(self.names(self.get("first")), [self.a(2), self.a(1)])
+
+    def test_the_group_order_is_never_broken_by_the_score(self):
+        self.repeat(self.a(1), 10, 70)                                           # 10 units, but long ago
+        self.repeat(self.a(2), 9, 1)                                             # 9 units, yesterday
+        rows = self.get("first")["rows"]
+        self.assertEqual([r["item_name"] for r in rows], [self.a(1), self.a(2)])  # the page groups by units, so the 10+ group stays first
 
     def test_one_big_bill_is_not_steady_selling(self):
         self.sale(self.a(1), 40, 10)                                             # all on one day
