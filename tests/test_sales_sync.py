@@ -736,10 +736,16 @@ class GatewayPeriod(TempState):
         sync.reader.period = None                                                            # a reader without the question (older code)
         self.run_cycles(sync, 10)
 
-    def test_the_question_is_asked_every_fifteen_minutes_at_most(self):
-        sync, reader, pusher = self.sync((date(2025, 6, 1), date(2027, 3, 31)))
-        self.run_cycles(sync, 20)                                                            # 20 cycles of 3 minutes: one hour
-        self.assertLessEqual(reader.asked, 5)
+    def test_the_question_is_asked_in_every_cycle_so_a_change_is_seen_at_once(self):
+        sync, reader, pusher = self.sync((date(2026, 2, 1), date(2027, 3, 31)))
+        self.run_cycles(sync, 30)
+        self.assertGreaterEqual(reader.asked, 28)                                            # about once per cycle
+        self.assertTrue(sync.state["backfill_done"])
+        reader.shown = (date(2025, 6, 1), date(2027, 3, 31))                                 # somebody sets F2 on the Gateway
+        with LogCapture() as log:
+            sync.step()                                                                      # the very next cycle
+        self.assertTrue(any("period now reaches back to 2025-06" in m for m in log.records))
+        self.assertFalse(sync.state["backfill_done"])                                        # and the earlier months are on their way
 
 
 class PeriodQuestion(unittest.TestCase):

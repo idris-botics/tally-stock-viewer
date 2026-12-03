@@ -69,6 +69,14 @@ How it stays safe:
 
 Smaller requests do not make Tally much quicker, because most of the time goes before it returns anything. Measured on a copy of the company on a laptop (October 2026, 1 December 2026, middle of three runs): a request that matched nothing took 1.7 s, one day 1.9 s, one week 2.1 s, the whole month (372 slips) 2.3 s. Asking day by day would take about 25 times as long in total for the same month. So the load is spread out in **time** instead. The shop PC may be slower than the laptop: the log shows how long each read took.
 
+## Tally's period (F2 on the Gateway)
+
+Tally only gives vouchers inside the period it is showing, whatever the company holds. That period goes back to the current financial year (1 April) every time Tally is restarted, so the feeder only ever sees the current year unless someone widens it.
+
+In every cycle the feeder asks Tally, in one very small request, which period it is showing. It writes a line in `logseeder.log` when that changes ("Tally is showing the period 2026-04-01 to 2027-03-31"). When the period starts earlier than the history loaded so far (somebody pressed F2 on the Gateway and chose an earlier start), the earlier months are loaded too: newest first, one per cycle, sales and purchases, as far back as the period reaches (never more than 60 months). Nothing else has to be done.
+
+It is safe when Tally goes back to the current year: months already loaded stay on the website, and an empty answer for a month outside Tally's period is never sent. If Tally does not accept an earlier start (the educational version of Tally does not), the log keeps showing the current year and nothing else happens.
+
 ## Check the whole feeder on your laptop before a release
 
 Double-click `tools\dev\FEEDER_LOCAL_CHECK.bat` with Tally open (company loaded, HTTP server on port 9000). It runs the **real feeder** against your Tally and a throw-away copy of the website, waits (about 8 minutes) until the sales and purchase histories are sent, then reads every month from Tally itself and compares units by month. The last line says `OVERALL: PASS` or `OVERALL: FAIL`, and `Nothing was sent to any real website.` Checked on 2 December 2026: every month identical, 2,858 stock designs, no warnings.

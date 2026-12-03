@@ -50,7 +50,7 @@ logger = logging.getLogger("feeder")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "data", "sales_sync_state.json")
 PURCHASE_STATE_PATH = os.path.join(BASE_DIR, "data", "purchase_sync_state.json")
-PERIOD_CHECK_MINUTES = 15             # how often Tally is asked which period it is showing (a very small question)
+PERIOD_CHECK_MINUTES = 0              # at most this often Tally is asked which period it is showing (a very small question): 0 = every cycle
 MAX_HISTORY_MONTHS = 60               # a widened Tally period never makes the history reach back further than this
 STATE_VERSION = 2
 
@@ -441,7 +441,7 @@ class SalesSync:
         return self._run(label, now, local.date())
 
     def _check_period(self, today):
-        """Asks Tally which period it is showing (the one set with F2 on the Gateway), at most every PERIOD_CHECK_MINUTES. Tally only
+        """Asks Tally which period it is showing (the one set with F2 on the Gateway), in every cycle. Tally only
         gives vouchers inside that period, so: a change is logged, and when it now reaches back further than the history loaded so far
         (somebody widened it) the earlier months are loaded too. A failed or unreadable answer changes nothing."""
         ask = getattr(self.reader, "period", None)
