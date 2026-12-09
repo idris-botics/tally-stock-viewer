@@ -74,6 +74,28 @@
         .tile[aria-pressed=true] { border-color: var(--accent); background: #eef4ff; }
         .tile.urgent b { color: #b91c1c; }
         .tile.soon b { color: #b45309; }
+        /* the three lists as one switch: a short row, not five big number cards */
+        .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: #fff; margin-bottom: 12px; }
+        .seg .tile { min-width: 0; border: 0; border-radius: 0; background: #fff; padding: 6px 4px; min-height: 52px; text-align: center; font-size: 13px; line-height: 1.2; font-weight: 700; color: var(--muted); display: flex; flex-direction: column; justify-content: center; }
+        .seg .tile + .tile { border-left: 1px solid var(--border); }
+        .seg .tile span { font-size: 13px; color: inherit; }
+        .seg .tile b { font-size: 13px; font-weight: 700; color: var(--muted); }
+        .seg .tile[aria-pressed=true] { background: var(--accent); color: #fff; }
+        .seg .tile[aria-pressed=true] b { color: #fff; }
+        .seg .tile.urgent:not([aria-pressed=true]) b { color: #b91c1c; }
+        /* one plain line per item; everything else sits behind "Details" */
+        .headline { margin-top: 4px; font-size: 14px; color: var(--muted); }
+        .headline .status { font-weight: 700; color: var(--warn-text); }
+        .headline .status.bad { color: var(--error-text); }
+        .headline .tag { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #f3f4f6; color: #4b5563; }
+        details.more > summary { list-style: none; display: flex; align-items: center; min-height: 44px; min-width: 64px; font-size: 13px; font-weight: 700; color: var(--accent); cursor: pointer; }
+        details.more > summary::-webkit-details-marker { display: none; }
+        details.more[open] > summary { color: var(--muted); }
+        details.more .chips { margin: 0 0 8px; }
+        .quietnote { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
+        .quietnote.warn { color: var(--warn-text); }
+        .quietnote:empty { display: none; }
+        details.help p { margin: 0; padding: 0 14px 12px; }
         .tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
         .search { display: flex; gap: 8px; flex: 1 1 240px; min-width: 0; }
         .search .field { position: relative; flex: 1 1 auto; min-width: 0; }
@@ -159,7 +181,7 @@
     </div>
     <div class="panel intro no-print">
         <h1>Stock management</h1>
-        <p class="muted" style="margin:0;">See what needs restocking, build an order list, and follow your orders. Works from the sales the shop sends from Tally and the stock changes this site has recorded.</p>
+        <p class="muted" style="margin:0;">What to buy next, what you have ordered, and what is not selling.</p>
     </div>
     <div id="msg" class="notice no-print" role="status" aria-live="polite"></div>
     <div class="tabs no-print" role="tablist" id="tabs" aria-label="Stock Management sections">
@@ -168,7 +190,7 @@
         <button type="button" role="tab" data-tab="ordered" title="Ordered: orders you have placed, with expected dates and overdue warnings">Ordered <span class="count" data-count="ordered"></span></button>
         <button type="button" role="tab" data-tab="slow" title="Slow stock: items in stock that have not sold for a long time">Slow stock <span class="count" data-count="slow"></span></button>
     </div>
-    <div id="banner" class="notice info no-print" role="status"></div>
+    <p id="banner" class="quietnote no-print" role="status"></p>
     <div class="panel no-print"><div id="panel"></div></div>
     <details class="note no-print" id="salesBox" title="What the shop has sent from Tally about sales. Open it to see the latest status.">
         <summary>Sales data</summary>
@@ -232,13 +254,13 @@
         var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         return parseInt(p[2], 10) + " " + months[parseInt(p[1], 10) - 1] + " " + p[0];
     }
+    function whenShort(iso) { return when(iso).replace(/ \d{4}$/, ""); }
     function chip(text, kind, hint) { return el("span", { class: "chip" + (kind ? " " + kind : ""), text: text, title: hint || text }); }
     function readable(text) { return String(text || "").replace(/\d{4}-\d{2}-\d{2}/g, function (day) { return when(day); }); }
-    function hideBanner() { banner.textContent = ""; banner.className = "notice no-print"; }
+    function hideBanner() { banner.textContent = ""; banner.className = "quietnote no-print"; }
     function setBanner(tracking) {
         banner.textContent = readable(tracking.banner);
-        banner.className = "notice no-print " + (tracking.stock_days >= 7 ? "success" : "info");
-        banner.style.position = "static";
+        banner.className = "quietnote no-print" + (tracking.stock_days >= 7 ? "" : " warn");
         banner.title = "How long the site has been recording stock changes. Estimates are only as good as this history.";
     }
     function setCount(tab, value, hot) {
@@ -287,7 +309,7 @@
         var qty = stepper(row.suggested_qty, "Quantity to order", "Suggested: what you usually buy of this design at a time if the purchase records show it; otherwise about a month of sales within the most you keep, less what is in stock now. Change it if you like.");
         var primary = el("button", { type: "button", class: row.on_order_list ? "secondary" : "", text: row.on_order_list ? "✓ On list - update" : "Add to order list",
             title: row.on_order_list ? "Already on your order list. Tap to save a changed quantity." : "Put this item on your order list with this quantity" });
-        var remove = el("button", { type: "button", class: "btn-delete", text: "Remove from list", title: "Take this item off your order list", style: row.on_order_list ? "" : "display:none" });
+        var remove = el("button", { type: "button", class: "secondary", text: "Remove from list", title: "Take this item off your order list", style: row.on_order_list ? "" : "display:none" });
         primary.addEventListener("click", async function () {
             primary.disabled = true;
             var result = await send("/draft", { action: "add", item_name: row.item_name, qty: parseInt(qty.input.value, 10) });
@@ -312,10 +334,9 @@
         });
         return el("div", { class: "actions" }, [qty.box, primary, remove]);
     }
-    function orderChip(order) { return order ? chip("Ordered " + when(order.ordered_on), "plain", "You already placed an order for this on " + when(order.ordered_on)) : null; }
 
     // ---------------- needs restocking: sold-out designs, last pieces, cars running thin
-    function soldText(row) { return "sold " + row.sold + " in the last " + row.window_days + " days"; }
+    function soldText(row) { return "sold " + row.sold + " in " + row.window_days + " days"; }
     // What happened before to designs with the same recent sales: a share of a group, never a promise about this design.
     function againText(percent) {
         var inTen = Math.round(percent / 10);
@@ -345,23 +366,33 @@
         var monthly = Math.round(row.sold_90 / 3);
         return row.sold_90 >= 9 && row.repeat_90 ? chip("about " + monthly + " a month", "warn", "A third of what it sold in the last 90 days. If this is more than you keep, consider keeping more of it.") : null;
     }
+    // One plain line says what matters; the rest of the facts sit behind "Details".
+    function headline(status, bad, facts, order) {
+        var line = el("div", { class: "headline" }, [el("span", { class: "status" + (bad ? " bad" : ""), text: status }), facts ? " · " + facts : ""]);
+        if (order) { line.appendChild(el("span", { class: "tag", text: "Ordered " + whenShort(order.ordered_on), title: "You already placed an order for this on " + when(order.ordered_on) })); }
+        return line;
+    }
+    function details(chips) {
+        chips = chips.filter(Boolean);
+        return chips.length ? el("details", { class: "more", title: "More facts about this design" }, [el("summary", { text: "Details" }), el("div", { class: "chips" }, chips)]) : null;
+    }
+    function lastSoldChip(row) { return row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null; }
     function firstRow(row) {
-        var chips = [row.in_stock > 0 ? chip("only 1 left", "warn", "One piece is left in stock") : chip(row.sold_out_since ? "none left since " + when(row.sold_out_since) : "none left", "bad", "Not in stock now"),
-            chip("sold " + row.sold + " in 90 days", "", "Units sold minus units returned in the last 90 days"), monthlyChip(row), lastYearChip(row),
-            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, boughtChip(row), orderChip(row.open_order)];
+        var status = row.in_stock > 0 ? "only 1 left" : (row.sold_out_since ? "none left since " + whenShort(row.sold_out_since) : "none left");
         return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }),
-            el("div", { class: "meta", text: row.car }), el("div", { class: "chips" }, chips), itemActions(row)]);
+            headline(status, row.in_stock <= 0, "sold " + row.sold + " in 90 days", row.open_order),
+            itemActions(row), details([chip(row.car, "plain", "The car this design belongs to"), monthlyChip(row), lastYearChip(row), lastSoldChip(row), boughtChip(row)])]);
     }
     function soldRow(row) {
-        var chips = [row.sold_out_since ? chip("sold out since " + when(row.sold_out_since), "bad", "The day the design ran out: seen by this site, or worked out from your sales and purchases") : chip("sold out", "bad", "Not in stock now"),
-            row.sold > 0 ? chip(soldText(row), "plain", "Units sold minus units returned in this period, from the shop's sales") : chip("went to zero recently", "plain", "No sales are recorded for it yet, but its stock dropped to zero recently"),
-            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, boughtChip(row), againChip(row), lastYearChip(row), orderChip(row.open_order)];
-        return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }), el("div", { class: "chips" }, chips), itemActions(row)]);
+        var facts = row.sold > 0 ? soldText(row) : "went to zero recently";
+        return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }),
+            headline(row.sold_out_since ? "sold out since " + whenShort(row.sold_out_since) : "sold out", true, facts, row.open_order),
+            itemActions(row), details([lastSoldChip(row), boughtChip(row), againChip(row), lastYearChip(row)])]);
     }
     function lastRow(row) {
-        var chips = [chip("only 1 left", "warn", "One piece is left in stock"), chip(soldText(row), "plain", "Units sold minus units returned in this period, from the shop's sales"),
-            row.last_sold ? chip("last sold " + when(row.last_sold), "plain", "Date of the most recent sale") : null, againChip(row), orderChip(row.open_order)];
-        return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }), el("div", { class: "chips" }, chips), itemActions(row)]);
+        return el("div", { class: "item" + (row.open_order ? " dim" : "") }, [el("div", { class: "name", text: row.item_name }),
+            headline("only 1 left", false, soldText(row), row.open_order),
+            itemActions(row), details([lastSoldChip(row), againChip(row)])]);
     }
     // Order first is shown in groups by recent sales, each saying once what happened to designs like these before.
     var FIRST_GROUPS = [{ low: 10, title: "Sold 10 or more in 90 days", label: "10 or more" }, { low: 5, title: "Sold 5 to 9 in 90 days", label: "5 to 9" },
@@ -391,13 +422,9 @@
         });
         return button;
     }
-    function firstSection(group, learned) {
-        var share = learned && group.label ? learned.groups.filter(function (g) { return g.label === group.label && g.percent !== null; })[0] : null;
+    function firstSection(group) {
         return el("div", { class: "firstgroup" }, [
             el("div", { class: "heading" }, [group.title, el("small", { text: group.rows.length + (group.rows.length === 1 ? " design" : " designs") })]),
-            share ? el("p", { class: "meta groupshare", style: "margin:0 0 8px", text: learned.in_stock_only
-                ? "In your records, when designs like these were in stock, " + againText(share.percent) + " sold within " + learned.days + " days."
-                : "In your past sales, " + againText(share.percent) + " designs like these sold again within " + learned.days + " days." }) : null,
             el("div", { style: "margin-bottom:8px" }, [addGroupButton(group)]),
             el("div", { class: "bin" }, group.rows.map(firstRow))]);
     }
@@ -473,7 +500,6 @@
         // with nothing to put first (a short history, or nothing urgent) the page opens on Sold out, as it used to
         if (opening && !first.totals.first) { s.view = "sold"; first = await getData({ tab: "needs", section: "sold", q: s.q }); }
         if (s.view === "last" && !first.settings.show_last_piece) { s.view = "sold"; first = await getData({ tab: "needs", section: "sold", q: s.q }); }
-        orderCount = (await getData({ tab: "order" })).total_items;
         // A search goes to the list that has results: typing a car while on Sold out jumps to Cars running thin when that is
         // where the matches are. Tapping a card never moves you, it only explains where the matches are.
         var switchedFor = "";
@@ -486,24 +512,23 @@
         }
         var totals = first.totals, settings = first.settings;
         ui.learned = first.sell_again;
-        setBanner({ banner: first.banner.text, stock_days: first.banner.calm ? 99 : 0 });
+        if (first.history_note) { hideBanner(); } else { setBanner({ banner: first.banner.text, stock_days: first.banner.calm ? 99 : 0 }); }       // the history note below says the same thing, with more
         var names = { first: "Order first", sold: "Sold out", last: "Last piece", thin: "Cars running thin" };
-        var tile = function (key, big, label, hint, kind) {
-            return el("button", { type: "button", class: "tile " + (key === "first" ? "lead " : "") + (kind || ""), "aria-pressed": s.view === key ? "true" : "false", title: hint, onclick: function () {
-                if (key === "order") { select("order"); return; }
-                s.view = key; s.cars = CARS_FIRST; s.thinPages = 1; s.firstPages = 1; load(); } }, [el("b", { text: String(big) }), el("span", { text: label })]);
+        var shortNames = { first: "Order first", sold: "Sold out", last: "Last piece", thin: "Thin cars" };
+        var tile = function (key, big, hint, kind) {
+            return el("button", { type: "button", class: "tile " + (kind || ""), "aria-pressed": s.view === key ? "true" : "false", title: hint, onclick: function () {
+                s.view = key; s.cars = CARS_FIRST; s.thinPages = 1; s.firstPages = 1; load(); } }, [el("span", { text: shortNames[key] }), el("b", { text: String(big) })]);
         };
-        var tileList = [tile("first", totals.first, "Order first", "Designs that sold at least " + settings.first_min_sold + " in the last 90 days, on different days, and have 1 or none left. Tap to show them.", totals.first ? "urgent" : ""),
-            tile("sold", totals.sold, "Sold out", "Designs that are not in stock now but sold in the last " + settings.window_days + " days, grouped by car. Tap to show them.", totals.sold ? "soon" : "")];
-        if (settings.show_last_piece) { tileList.push(tile("last", totals.last, "Last piece", "Designs with only one piece left that sell often. Tap to show them.", totals.last ? "soon" : "")); }
-        tileList.push(tile("thin", totals.thin, "Cars running thin", "Cars where only a small share of their designs is in stock. Tap to show them.", totals.thin ? "soon" : ""));
-        tileList.push(tile("order", orderCount, "On order list", "Designs you have already picked to order. Tap to open the order list.", ""));
-        var tiles = el("div", { class: "tiles" }, tileList);
+        var tileList = [tile("first", totals.first, "Designs that sold at least " + settings.first_min_sold + " in the last 90 days, on different days, and have 1 or none left. Tap to show them.", totals.first ? "urgent" : ""),
+            tile("sold", totals.sold, "Designs that are not in stock now but sold in the last " + settings.window_days + " days, grouped by car. Tap to show them.", "")];
+        if (settings.show_last_piece) { tileList.push(tile("last", totals.last, "Designs with only one piece left that sell often. Tap to show them.", "")); }
+        tileList.push(tile("thin", totals.thin, "Cars where only a small share of their designs is in stock. Tap to show them.", ""));
+        var tiles = el("div", { class: "seg", role: "group", "aria-label": "Which list to show" }, tileList);
         var search = searchBox(s.q, function (value) { s.q = value; s.cars = CARS_FIRST; s.thinPages = 1; s.firstPages = 1; s.pickView = true; load(); }, "Search a design or car",
             "Type part of a design name or a car, then press Search. If nothing matches here, it jumps to the list that has matches.");
         var list = el("div", {});
         if (first.history_note) {
-            list.appendChild(el("div", { class: "notice historynote", id: "historyNote", style: "display:block;position:static;color:var(--warn-text);background:var(--warn-bg)", role: "status",
+            list.appendChild(el("p", { class: "quietnote warn", id: "historyNote", role: "status",
                 title: "The shop sends its sales history newest month first, so older sales are still arriving.", text: readable(first.history_note) }));
         }
         if (switchedFor) {
@@ -519,15 +544,14 @@
         } else if (s.view === "first") {
             var urgent = first.rows.slice(), urgentPage = 1, urgentLast = first;
             while (urgentPage < s.firstPages && urgentLast.more) { urgentPage += 1; urgentLast = await getData({ tab: "needs", section: "first", q: s.q, page: urgentPage }); urgent = urgent.concat(urgentLast.rows); }
-            list.appendChild(el("p", { class: "meta", id: "firstWhy", style: "margin:0 0 10px", text: "Sold " + settings.first_min_sold + " or more in the last 90 days, on at least 2 different days, with 1 or none left. These are the ones to look at first out of Sold out and Last piece. In each group, the ones most likely to be bought again come first: they sold recently, or you have reordered them many times. Ones you have already ordered are at the end." }));
-            if (!urgent.length) { list.appendChild(emptyState(s.q ? "No match in Order first" : "Nothing needs ordering first", s.q ? "Try a shorter search, or tap another card above." : "No design that sells repeatedly is down to its last piece or sold out.")); }
-            else { firstGroups(urgent).forEach(function (group) { list.appendChild(firstSection(group, first.sell_again)); }); }
+            if (!urgent.length) { list.appendChild(emptyState(s.q ? "No match in Order first" : "Nothing needs ordering first", s.q ? "Try a shorter search, or tap another list above." : "No design that sells repeatedly is down to its last piece or sold out.")); }
+            else { firstGroups(urgent).forEach(function (group) { list.appendChild(firstSection(group)); }); }
             if (urgentLast.more) { moreButton2 = el("button", { type: "button", class: "secondary", style: "width:100%;margin-top:6px", text: "Show more designs (" + (urgentLast.total - urgent.length) + " more)", title: "Add the next 100 designs to the list", onclick: function () { s.firstPages += 1; load(); } }); }
         } else {
             var data = await loadCars({ tab: "needs", section: s.view, q: s.q }, first, s.cars);
             if (!data.groups.length) {
                 var other = SECTION_ORDER.filter(function (name) { return name !== s.view && totals[name] > 0 && (name !== "last" || settings.show_last_piece); });
-                var hint = s.q && other.length ? "There are matches in \u201c" + names[other[0]] + "\u201d. Tap that card above to see them." : "Try a shorter search.";
+                var hint = s.q && other.length ? "There are matches in \u201c" + names[other[0]] + "\u201d. Tap that list above to see them." : "Try a shorter search.";
                 list.appendChild(s.view === "sold" ? emptyState(s.q ? "No match in Sold out" : "Nothing sold out needs attention", s.q ? hint : "Designs that sold recently and are not in stock appear here once the shop's sales arrive.")
                                                    : emptyState(s.q ? "No match in Last piece" : "No design is down to a last piece that sells often", s.q ? hint : "Designs with one piece left and recent sales appear here."));
             }
@@ -540,7 +564,7 @@
                     title: "Add the next " + CARS_STEP + " cars to the list", onclick: function () { s.cars += CARS_STEP; load(); } });
             }
         }
-        // settings, at the top of the tab
+        // settings: at the bottom, closed
         var fields = {};
         function numberField(key, label, min, max, hint) {
             fields[key] = el("input", { type: "number", min: String(min), max: String(max), step: "1", inputmode: "numeric", value: String(settings[key]), title: hint });
@@ -550,7 +574,7 @@
         fields.window_days.value = String(settings.window_days);
         fields.show_last_piece = el("input", { type: "checkbox", title: "Show the Last piece list" });
         fields.show_last_piece.checked = !!settings.show_last_piece;
-        var settingsBox = el("details", { class: "settings", style: "margin:0 0 14px", title: "How the lists decide what to show" }, [el("summary", { text: "Settings" }), el("div", { class: "fields" }, [
+        var settingsBox = el("details", { class: "settings", title: "How the lists decide what to show" }, [el("summary", { text: "Settings" }), el("div", { class: "fields" }, [
             numberField("keep_max", "Most pieces you keep of a design", 1, 10, "Suggested orders never take a design above this."),
             numberField("first_min_sold", "Order first: sold at least (last 90 days)", 2, 50, "Raise it for a shorter Order first list, lower it for a longer one."),
             numberField("min_sold", "Sold at least (to be listed)", 1, 50, "A sold-out design is listed only if it sold at least this many in the period."),
@@ -567,17 +591,20 @@
                 var result = await send("/settings", body);
                 if (result.ok) { say("Settings saved."); load(); } else { say(result.data.error || "Could not save.", true); }
             } })])]);
-        var how = "Order first is the short list: designs that keep selling and have 1 or none left. Sold out lists every design that is not in stock but sold recently, under its car. Last piece lists designs with one piece left that keep selling. Cars running thin lists cars where only a small share of their designs is in stock: the cars dealers open most first, then those whose missing designs sold most. A suggested order never takes a design above the most pieces you keep. Nothing is sent to anyone until you copy the order list yourself.";
         var learned = first.sell_again;
-        var againNote = learned ? el("details", { class: "note", id: "againNote", title: "Where the 'sold again' figures come from" }, [el("summary", { text: "What \u201csold again\u201d means" }),
-            el("p", { text: "Worked out from your own sales. On " + learned.dates + " past dates, a week apart, designs were grouped by what they had sold in the " + learned.past_days + " days before, and checked for a sale in the " + learned.days + " days after." + (learned.in_stock_only ? " Only times the design was in stock are counted (worked out from the purchases). The share that sold:" : " The share that sold again:") }),
-            el("p", { text: learned.groups.filter(function (g) { return g.percent !== null; }).map(function (g) { return "sold " + g.label + ": " + againText(g.percent); }).join("  \u00b7  ") + "." }),
+        var againParts = learned ? [el("p", { text: "What “sold again” means. Worked out from your own sales. On " + learned.dates + " past dates, a week apart, designs were grouped by what they had sold in the " + learned.past_days + " days before, and checked for a sale in the " + learned.days + " days after." + (learned.in_stock_only ? " Only times the design was in stock are counted (worked out from the purchases). The share that sold:" : " The share that sold again:") }),
+            el("p", { text: learned.groups.filter(function (g) { return g.percent !== null; }).map(function (g) { return "sold " + g.label + ": " + againText(g.percent); }).join("  ·  ") + "." }),
             el("p", { text: learned.in_stock_only ? "It is a guide to which designs keep selling, not a promise. It does not know about seasons or one-off orders."
-                : "It is a guide to which designs keep selling, not a promise. It does not know whether a design was in stock on those dates (one that had nothing to sell counts as not sold again, so the figures are on the low side), nor about seasons or one-off orders. Once the shop also sends purchases, only times the design was in stock will be counted." })])
-            : el("p", { class: "meta", id: "againNote", style: "margin:0 0 14px", text: "\u201cSold again\u201d figures appear once the sales history is long enough (about five months)." });
-        panel.replaceChildren.apply(panel, [settingsBox, note("How to read this page", how), tiles, el("div", { class: "tools" }, [search]), list, moreButton2,
-            el("div", { style: "margin-top:14px" }, [againNote]),
-            el("p", { class: "fineprint", text: "Based on the sales the shop has sent from Tally and on the stock changes this site has seen. It cannot know about seasons, one-off orders, or items sold without being recorded. Always check before you order." })].filter(Boolean));
+                : "It is a guide to which designs keep selling, not a promise. It does not know whether a design was in stock on those dates (one that had nothing to sell counts as not sold again, so the figures are on the low side), nor about seasons or one-off orders." })]
+            : [el("p", { text: "“Sold again” figures appear once the sales history is long enough (about five months)." })];
+        var help = el("details", { class: "note help", id: "help", title: "How the lists are worked out" }, [el("summary", { text: "How this page works" }),
+            el("p", { text: "Order first is the short list: designs that sold " + settings.first_min_sold + " or more in the last 90 days, on at least 2 different days, and have 1 or none left. In each group, the ones most likely to be bought again come first. Ones you have already ordered are at the end." }),
+            el("p", { text: "Sold out lists every design that is not in stock but sold recently, under its car. Last piece lists designs with one piece left that keep selling. Cars running thin lists cars where only a small share of their designs is in stock." }),
+            el("p", { text: "A suggested order never takes a design above the most pieces you keep. Nothing is sent to anyone until you copy the order list yourself." }),
+            el("div", { id: "againNote" }, againParts)]);
+        panel.replaceChildren.apply(panel, [tiles, el("div", { class: "tools" }, [search]), list, moreButton2,
+            el("p", { class: "fineprint", text: "A guide from your sales, not a promise. It cannot know about seasons or one-off orders. Always check before you order." }),
+            help, settingsBox].filter(Boolean));
     }
 
     // ---------------- order list
@@ -619,17 +646,20 @@
         document.getElementById("printSheet").textContent = data.text || "";
         var expected = el("input", { type: "date", min: "2020-01-01", "aria-label": "Expected date", title: "When you expect the goods to arrive. Optional; it lets the Ordered tab warn you when an order is late." });
         var ticks = {};
-        var parts = [note("About the order list", "This is your own working list. Edit the quantities and notes, copy it as text to send on WhatsApp, or print it. Nothing is sent to a supplier by this page. Marking items as ordered moves them to the Ordered tab so you can follow up.")];
+        var parts = [];
         parts.push(el("div", { class: "bar" }, [
             el("div", { class: "grow" }, [el("strong", { text: data.total_items + (data.total_items === 1 ? " item" : " items") + " to order" })]),
-            el("button", { type: "button", class: "secondary", text: "Copy as text", disabled: !data.total_items, title: "Copy the whole list as plain text, ready to paste into WhatsApp", onclick: function () { copyText(data.text); } }),
-            el("button", { type: "button", class: "secondary", text: "Print", disabled: !data.total_items, title: "Print the list on one clean page", onclick: function () { window.print(); } }),
-            el("button", { type: "button", class: "secondary", text: "Download Excel", disabled: !data.total_items, title: "Download this order list as an Excel file, with the quantities and notes shown here", onclick: function () { window.location.href = BASE + "/export?what=order"; } }),
+            el("button", { type: "button", text: "Copy as text", disabled: !data.total_items, title: "Copy the whole list as plain text, ready to paste into WhatsApp", onclick: function () { copyText(data.text); } }),
             el("button", { type: "button", class: "secondary", text: "Undo", disabled: !data.can_undo, title: "Undo your last order action (placing, receiving, cancelling or changing a date)", onclick: undo })]));
+        if (data.total_items) {
+            parts.push(el("details", { class: "more", title: "Other ways to take this list with you" }, [el("summary", { text: "Print or download" }), el("div", { class: "bar" }, [
+                el("button", { type: "button", class: "secondary", text: "Print", title: "Print the list on one clean page", onclick: function () { window.print(); } }),
+                el("button", { type: "button", class: "secondary", text: "Download Excel", title: "Download this order list as an Excel file, with the quantities and notes shown here", onclick: function () { window.location.href = BASE + "/export?what=order"; } })])]));
+        }
         if (!data.total_items) {
             parts.push(emptyState("Your order list is empty", "Add designs from the Needs restocking tab."));
         } else {
-            parts.push(el("div", { class: "bar" }, [el("label", { class: "inline", title: expected.title }, ["Expected date (optional) ", expected]),
+            parts.push(el("div", { class: "bar" }, [el("label", { class: "inline", title: expected.title }, ["Expected date ", expected]),
                 el("div", { class: "grow" }),
                 el("button", { type: "button", class: "secondary", text: "Mark ticked as ordered", title: "Move only the items you ticked to the Ordered tab", onclick: function () {
                     var keys = Object.keys(ticks).filter(function (k) { return ticks[k].checked; });
@@ -654,10 +684,10 @@
                 });
                 box.appendChild(el("div", { class: "item" }, [
                     el("div", { style: "display:flex;gap:12px;align-items:flex-start" }, [tick, el("div", { class: "name", text: item.item_name })]),
-                    el("div", { class: "chips" }, [chip(item.in_stock ? item.in_stock + " in stock now" : "none in stock", item.in_stock ? "plain" : "bad", "What the shop's last stock update showed"),
-                        item.sold_90 === null || item.sold_90 === undefined ? null : chip("sold " + item.sold_90 + " in 90 days", "plain", "Units sold minus units returned in the last 90 days"),
-                        item.has_open_order ? chip("already has an open order", "warn", "An earlier order for this item has not arrived yet") : null]),
-                    el("div", { class: "actions" }, [qty.box, el("div", { class: "grow" }), el("button", { type: "button", class: "btn-delete", text: "Remove", title: "Take this item off the order list", onclick: async function () {
+                    el("div", { class: "headline" }, [el("span", { class: "status" + (item.in_stock ? "" : " bad"), text: item.in_stock ? item.in_stock + " in stock now" : "none in stock" }),
+                        item.sold_90 === null || item.sold_90 === undefined ? "" : " \u00b7 sold " + item.sold_90 + " in 90 days",
+                        item.has_open_order ? el("span", { class: "tag", text: "Already ordered", title: "An earlier order for this item has not arrived yet" }) : null]),
+                    el("div", { class: "actions" }, [qty.box, el("div", { class: "grow" }), el("button", { type: "button", class: "secondary", text: "Remove", title: "Take this item off the order list", onclick: async function () {
                         var result = await send("/draft", { action: "remove", item_key: item.item_key });
                         if (result.ok) { load(); } else { say(result.data.error || "Could not remove.", true); }
                     } })]),
@@ -665,6 +695,7 @@
             });
             parts.push(box);
         });
+        parts.push(note("How the order list works", "This is your own working list. Edit the quantities and notes, copy it as text to send on WhatsApp, or print it. Nothing is sent to a supplier by this page. Marking items as ordered moves them to the Ordered tab so you can follow up."));
         panel.replaceChildren.apply(panel, parts);
     }
 
@@ -790,8 +821,7 @@
         var data = await getData({ tab: "ordered", page: ui.ordered.page });
         hideBanner();
         if (ui.ordered.preview) { renderImport(); return; }      // coming back to the page must not lose the file being checked
-        var parts = [note("About orders", "This is a reminder list, not accounting. When the stock of an ordered item goes up, its order is marked received by itself, using the actual increase. That can be only part of an order, or not a delivery at all (a customer bringing one back), so check the list below: you can keep waiting for the rest, or say it has not arrived. Change the expected date or cancel an order any time; Undo takes back your last action."),
-            el("div", { class: "bar" }, [el("div", { class: "grow" }, [el("strong", { text: data.total + (data.total === 1 ? " open order" : " open orders") })]),
+        var parts = [el("div", { class: "bar" }, [el("div", { class: "grow" }, [el("strong", { text: data.total + (data.total === 1 ? " open order" : " open orders") })]),
                 el("button", { type: "button", class: "secondary", text: "Download Excel", disabled: !data.total && !data.recent.length, title: "Download the open orders and the orders received in the last 30 days as an Excel file", onclick: function () { window.location.href = BASE + "/export?what=ordered"; } }),
                 el("button", { type: "button", class: "secondary", text: "Undo", disabled: !data.can_undo, title: "Undo your last order action", onclick: undo })]),
             importControls()];
@@ -837,17 +867,16 @@
                     el("button", { type: "button", class: "secondary", text: "Not arrived", title: "It was not a delivery (for example a customer's return): put the whole order back as open", onclick: function () {
                         if (window.confirm("Put the order for " + order.item_name + " back as not arrived?")) { put("reopen", "The order is open again."); } } })])])]));
         });
+        parts.push(note("How orders are followed", "This is a reminder list, not accounting. When the stock of an ordered item goes up, its order is marked received by itself, using the actual increase. That can be only part of an order, or not a delivery at all (a customer bringing one back), so check the list below: you can keep waiting for the rest, or say it has not arrived. Change the expected date or cancel an order any time; Undo takes back your last action."));
         panel.replaceChildren.apply(panel, parts);
     }
 
     // ---------------- slow stock
-    function waitingChip(row, source) {
-        if (source !== "sales") { return chip("sitting " + row.days_sitting + " days", "warn", "Days since the quantity last went down, or since it came into stock"); }
-        if (row.last_bought && (!row.last_sold || row.last_bought > row.last_sold)) {
-            return chip(row.days_sitting + " days since it came, none sold", "warn", "Counted from the latest purchase");
-        }
-        if (row.last_sold) { return chip("no sale for " + row.days_sitting + " days", "warn", "Days since the last sale, or since it came back into stock"); }
-        return chip("no sale in at least " + row.days_sitting + " days", "warn", "The sales records begin then: it may have been waiting longer");
+    function waitingText(row, source) {
+        if (source !== "sales") { return "sitting " + row.days_sitting + " days"; }
+        if (row.last_bought && (!row.last_sold || row.last_bought > row.last_sold)) { return row.days_sitting + " days since it came, none sold"; }
+        if (row.last_sold) { return "no sale for " + row.days_sitting + " days"; }
+        return "no sale in at least " + row.days_sitting + " days";
     }
     async function renderSlow() {
         var s = ui.slow;
@@ -863,8 +892,7 @@
         var twoPlus = el("input", { type: "checkbox", title: "Leave out designs with a single piece" });
         twoPlus.checked = s.twoPlus;
         twoPlus.addEventListener("change", function () { s.twoPlus = twoPlus.checked; s.page = 1; load(); });
-        var parts = [note("About slow stock", "Slow stock is in stock now, but has not sold for the chosen number of days. It uses the shop's sales when they reach back that far, and otherwise the stock changes this site has seen. A restock does not count as a sale. The list only appears once there is enough history, because a shorter history would be misleading."),
-            el("div", { class: "bar" }, [el("label", { class: "inline" }, ["Nothing sold for at least ", select]), el("label", { class: "inline" }, ["Show ", order]),
+        var parts = [el("div", { class: "bar" }, [el("label", { class: "inline" }, ["Nothing sold for at least ", select]), el("label", { class: "inline" }, ["Show ", order]),
                 el("label", { class: "inline", style: "min-height:44px", title: twoPlus.title }, [twoPlus, "Only 2 or more pieces"])])];
         if (data.insufficient_history) {
             parts.push(emptyState("Not enough history yet", data.message));
@@ -887,14 +915,15 @@
             if (!data.rows.length) { parts.push(emptyState("No slow items", "Everything in stock has sold recently.")); }
             data.rows.forEach(function (row) {
                 parts.push(el("div", { class: "bin" }, [el("div", { class: "item" }, [el("div", { class: "name", text: row.item_name }),
-                    el("div", { class: "chips" }, [chip(row.qty + " in stock", "plain", "Quantity in stock now"), waitingChip(row, data.source),
-                        chip(row.last_decrease ? "last sold " + when(row.last_decrease) : (data.source === "sales" ? "no sale in the sales history" : "no sale since tracking began"), "plain", data.source === "sales" ? "Date of the most recent sale" : "Date the quantity last went down"),
+                    el("div", { class: "headline" }, [el("span", { class: "status", text: row.qty + " in stock" }), " \u00b7 " + waitingText(row, data.source)]),
+                    details([chip(row.last_decrease ? "last sold " + when(row.last_decrease) : (data.source === "sales" ? "no sale in the sales history" : "no sale since tracking began"), "plain", data.source === "sales" ? "Date of the most recent sale" : "Date the quantity last went down"),
                         boughtChip(row)])])]));
             });
             var more = moreButton(data, function () { s.page += 1; load(); });
             if (more) { parts.push(more); }
         }
         parts.push(el("p", { class: "fineprint", text: "Estimates only. A quiet item may simply be seasonal or kept for a regular customer. Think before you discount or stop reordering." }));
+        parts.push(note("How slow stock is worked out", "Slow stock is in stock now, but has not sold for the chosen number of days. It uses the shop's sales when they reach back that far, and otherwise the stock changes this site has seen. A restock does not count as a sale. The list only appears once there is enough history, because a shorter history would be misleading."));
         panel.replaceChildren.apply(panel, parts);
     }
 

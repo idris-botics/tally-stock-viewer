@@ -4,6 +4,7 @@ scratch copy's fake data. Set STOCK_SHOTS_DIR to also save a screenshot of each 
 
 What this does not cover: Edge only (not Safari or a real phone), and real fingers."""
 import os
+import re
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -256,7 +257,7 @@ class PhoneUi(unittest.TestCase):
         self.assertGreaterEqual(rows.count(), 3)
         self.assertIn("in 90 days", rows.first.inner_text())
         def sold_figures():
-            return [int(t.split()[1]) for t in page.locator("#panel .item .chip", has_text="in 90 days").all_inner_texts()]
+            return [int(re.search(r"sold (\d+) in 90 days", t).group(1)) for t in page.locator("#panel .item .headline", has_text="in 90 days").all_inner_texts()]
         self.assertEqual(sold_figures(), sorted(sold_figures(), reverse=True))           # best sellers first
         top = rows.first.locator(".name").inner_text()
         with self.db.get_connection() as conn:                                           # once ordered, it goes to the end
@@ -268,6 +269,7 @@ class PhoneUi(unittest.TestCase):
         ordered = ["Ordered" in text for text in texts]
         self.assertEqual(ordered, sorted(ordered))                                       # every ordered design after every other one
         self.assertTrue(any(text.startswith(top) and "Ordered" in text for text in texts))
+        page.locator("#help > summary").click()                                          # the explanations live in one closed "How this page works" drawer
         self.assertIn("about five months", page.locator("#againNote").inner_text())       # too little history for "sold again" figures
         self.assertEqual(page.locator("[data-count=needs]").inner_text(), str(rows.count()))
 
@@ -381,10 +383,11 @@ class PhoneUi(unittest.TestCase):
         titles = page.evaluate("Array.from(document.querySelectorAll('#panel details.bin summary b')).map(e => e.textContent)")
         self.assertEqual(len(set(titles)), 70)                                                          # no car shown twice or lost
 
-    def test_settings_are_at_the_top_and_save_and_a_short_list_has_no_more_button(self):
+    def test_settings_are_at_the_bottom_and_save_and_a_short_list_has_no_more_button(self):
         page = self.open("phone-390", "needs")
         self.assertEqual(page.locator("#panel > details.settings").count(), 1)
-        self.assertEqual(page.evaluate("document.querySelector('#panel').firstElementChild.className"), "settings")        # the very first thing on the tab
+        self.assertEqual(page.evaluate("document.querySelector('#panel').lastElementChild.className"), "settings")         # out of the way, after the list and the help
+        self.assertIsNone(page.locator("#panel > details.settings").get_attribute("open"))
         self.assertEqual(page.locator("#panel button", has_text="more cars").count(), 0)
         page.locator("#panel details.settings > summary").click()
         page.fill("#panel details.settings input[type=number] >> nth=0", "2")                                             # most pieces you keep
