@@ -6690,7 +6690,8 @@ def _stock_sell_again_compute(conn, covered_from):
     was sold since), and only dates on which the design WAS in stock are counted: "if you have it, how often does it
     sell". Without them a design that had nothing to sell counts as "not sold again", which makes the shares too low
     ("in_stock_only" says which of the two was done). Checked on the shop's April to November 2026: 0.4% of designs
-    rebuilt to a negative stock."""
+    rebuilt to a negative stock. On April 2025 to November 2026 (71 weekly dates, in stock only) the shares were 32/45/55/74/87%
+    and the same within 3 points on the 2025 dates and on the 2026 dates: they hold from year to year."""
     from bisect import bisect_left
     from itertools import groupby
 
@@ -6772,6 +6773,8 @@ def _stock_last_bought(conn):
 
 
 STOCK_RECENCY_HALF_LIFE_DAYS = 30
+STOCK_FIRST_BUY_BOOST = 0.4           # "Order first" ranking: extra weight for each earlier purchase of the design ...
+STOCK_FIRST_BUY_BOOST_MAX = 8         # ... counting at most this many purchases
 
 
 def _stock_recency_weight(conn, keys, today):
@@ -6847,7 +6850,8 @@ def _stock_needs_compute(conn, settings):
     def suggested(key):
         """How many to ORDER. If the shop has bought this design before: what it usually buys at a time (the median of its last
         three purchases; on the shop's own April to November 2026 purchases this was right 63% of the time against 53% for the
-        rule below, and much nearer for fast sellers). Otherwise up to the usual stock level (the last restock, else about a
+        rule below, and much nearer for fast sellers; on April 2025 to November 2026 it matched the next purchase exactly 69% of the
+        time and within 1 piece 92%). Otherwise up to the usual stock level (the last restock, else about a
         month of sales), never above the most the shop keeps, less what is in stock now. At least 1."""
         if key in bought:
             return max(1, bought[key][2])
@@ -6882,8 +6886,10 @@ def _stock_needs_compute(conn, settings):
 
     def likely(key):
         """Inside a group, the designs the shop is most likely to buy again come first: units that sold recently count more, and so does
-        a design the shop has bought on many days (a regular reorder, bought again 85% of the time after 5 or more buys)."""
-        return recency.get(key, 0.0) * (1 + 0.2 * min(bought.get(key, (None, None, None, 0))[3], 5))
+        a design the shop has bought on many days (a regular reorder). Checked on 20 months of the shop's books (April 2025 to November
+        2026, 6,394 weekly cases): after 5 or more earlier buys the shop bought the design again within 30 days 67% of the time, after
+        1 or 2 buys 41%. 0.4 per buy, up to 8 buys, ranked better than 0.2 up to 5 on both years' dates separately."""
+        return recency.get(key, 0.0) * (1 + STOCK_FIRST_BUY_BOOST * min(bought.get(key, (None, None, None, 0))[3], STOCK_FIRST_BUY_BOOST_MAX))
 
     first_rows = []
     for key in first_keys:                                                                       # one big bill is not steady selling: repeat is required
