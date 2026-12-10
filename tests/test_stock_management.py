@@ -221,7 +221,10 @@ class OrderList(StockMgmtBase):
         self.sql("INSERT INTO sales_lines VALUES ('aaaaaaaa', '2026-03-10', 'sale', 'CARA ITEM 001', 'CARA ITEM 001', 2)")
         self.app_module._stock_mgmt_cache_clear()
         self.add("CARA ITEM 001", 5)
-        rows = {r["item_key"]: r for r in self.get("needs", section="sold")["rows"]}
+        data = self.get("needs", section="sold")
+        self.assertNotIn("CARA ITEM 001", [r["item_key"] for r in data["rows"]])      # nothing more to do: left out, and counted
+        self.assertEqual(data["hidden"]["sold"]["list"], 1)
+        rows = {r["item_key"]: r for r in self.get("needs", section="sold", handled="1")["rows"]}
         self.assertTrue(rows["CARA ITEM 001"]["on_order_list"])
 
 

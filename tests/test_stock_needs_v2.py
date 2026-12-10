@@ -196,12 +196,24 @@ class SoldOut(V2Base):
         self.event(a(1), 2, 0, 60)
         self.assertEqual(sorted(self.names(self.get("sold"))), sorted([a(1), self.item("CARB", 1)]))
 
-    def test_an_open_order_shows_its_badge_and_the_row_stays(self):
-        a1 = self.item("CARA", 1)
-        self.sale(a1, 2, 10)
+    def test_ordered_and_listed_designs_leave_the_list_and_can_be_shown(self):
+        a1, a2, a3 = (self.item("CARA", n) for n in (1, 2, 3))
+        for name in (a1, a2, a3):
+            self.sale(name, 2, 10)
         self.sql("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-17T05:00:00')", (a1.upper(), a1))
-        row = self.get("sold")["rows"][0]
+        self.sql("INSERT INTO restock_draft (item_key, item_name, qty, added_at_utc) VALUES (?, ?, 1, '2026-03-19T05:00:00')", (a2.upper(), a2))
+        self.app_module._stock_mgmt_cache_clear()
+        data = self.get("sold")
+        self.assertEqual(self.names(data), [a3])                                  # only what still needs ordering
+        self.assertEqual((data["totals"]["sold"], data["hidden"]["sold"]), (1, {"list": 1, "ordered": 1}))
+        everything = self.get("sold", handled="1")
+        self.assertEqual(sorted(self.names(everything)), [a1, a2, a3])
+        self.assertEqual(everything["totals"]["sold"], 3)
+        row = [r for r in everything["rows"] if r["item_name"] == a1][0]
         self.assertEqual(row["open_order"]["ordered_on"], "2026-03-17")
+        self.assertTrue([r for r in everything["rows"] if r["item_name"] == a2][0]["on_order_list"])
+        response = self.admin.get(BASE + "/data", query_string=dict(tab="needs", section="sold", handled="yes"))
+        self.assertEqual(response.status_code, 400)
 
     def test_search_and_the_car_filter(self):
         self.sale(self.item("CARA", 1), 2, 10); self.sale(self.item("CARB", 1), 2, 10)
@@ -280,7 +292,8 @@ class SuggestedQuantity(V2Base):
         row = self.get("sold")["rows"][0]
         self.assertEqual(self.admin.post(BASE + "/draft", json={"action": "add", "item_name": row["item_name"], "qty": row["suggested_qty"]}).status_code, 200)
         self.assertEqual(self.db_one("SELECT qty FROM restock_draft WHERE item_key = ?", (a1.upper(),)), row["suggested_qty"])
-        self.assertTrue(self.get("sold")["rows"][0]["on_order_list"])
+        self.assertTrue(self.get("sold", handled="1")["rows"][0]["on_order_list"])
+        self.assertEqual(self.get("sold")["rows"], [])
 
     def test_an_item_known_only_from_sales_can_be_added_to_the_order_list(self):
         self.sale("ONLY IN SALES", 2, 10)
@@ -559,7 +572,7 @@ class CachesAreFresh(V2Base):
         self.warm()
         self.assertEqual(self.admin.post(BASE + "/draft", json={"action": "add", "item_name": a1, "qty": 2}).status_code, 200)
         self.cold()
-        self.assertTrue(self.get("sold")["rows"][0]["on_order_list"])
+        self.assertEqual((self.get("sold")["rows"], self.get("sold")["hidden"]["sold"]["list"]), ([], 1))
         self.warm()
         self.assertEqual(self.admin.post(BASE + "/draft", json={"action": "remove", "item_key": a1}).status_code, 200)
         self.cold()

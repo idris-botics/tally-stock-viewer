@@ -6965,7 +6965,7 @@ def _stock_needs_compute(conn, settings):
         history_note = f"Based on sales since {covered_from}. Older history is still loading."
     return {"first": first_rows, "sold": sold_rows, "last": last_rows, "thin": [row for _key, row in thin], "car_items": car_items,
             "banner": banner, "tracking": tracking, "settings": settings, "make_row": make_row, "history_note": history_note,
-            "sell_again": sell_again}
+            "sell_again": sell_again, "handled": dict({key: "list" for key in on_list}, **{key: "ordered" for key in orders})}
 
 
 def _stock_group_light(pairs):
@@ -6979,17 +6979,23 @@ def _stock_group_light(pairs):
     return [entry for _key, entry in pairs]
 
 
-def _stock_tab_needs(conn, section, q, page, block, car):
+def _stock_tab_needs(conn, section, q, page, block, car, show_handled=False):
+    """One page of a Needs-restocking list. Designs already on the order list or ordered are left out (they need nothing
+    more) unless `show_handled`; "hidden" says how many were left out of each list, so the page can offer to show them."""
     settings = _stock_mgmt_settings(conn)
     data = _stock_mgmt_cached(("needs_all", get_data_versions()["data_version"]), lambda: _stock_needs_compute(conn, settings))
     query = _stock_item_key(q)
+    handled = data["handled"]
+    hidden = {}
 
-    def keep_items(entries):
-        if not query:
-            return entries
-        return [e for e in entries if query in e[0] or query in _stock_item_key(e[6])]
+    def keep_items(name, entries):
+        if query:
+            entries = [e for e in entries if query in e[0] or query in _stock_item_key(e[6])]
+        left_out = [handled[e[0]] for e in entries if e[0] in handled]
+        hidden[name] = {"list": left_out.count("list"), "ordered": left_out.count("ordered")}
+        return entries if show_handled else [e for e in entries if e[0] not in handled]
 
-    lists = {"first": keep_items(data["first"]), "sold": keep_items(data["sold"]), "last": keep_items(data["last"]),
+    lists = {"first": keep_items("first", data["first"]), "sold": keep_items("sold", data["sold"]), "last": keep_items("last", data["last"]),
              "thin": [r for r in data["thin"] if not query or query in r["car_key"]]}
     if block == "car_items":
         rows = data["car_items"](_stock_item_key(car))
@@ -7001,7 +7007,7 @@ def _stock_tab_needs(conn, section, q, page, block, car):
         payload["rows"] = [make_row(*entry) for entry in payload["rows"]]       # the page's rows only
     payload.update(tab="needs", section=section, block=block, totals={name: len(rows_) for name, rows_ in lists.items()},
                    settings=data["settings"], tracking=data["tracking"], banner=data["banner"], history_note=data["history_note"],
-                   sell_again=data["sell_again"])
+                   sell_again=data["sell_again"], hidden=hidden, show_handled=bool(show_handled))
     return payload
 
 
@@ -7188,7 +7194,10 @@ def _stock_mgmt_args():
     min_qty = args.get("min_qty", 1, type=int)
     if min_qty not in (1, 2):
         raise _StockMgmtError("min_qty must be 1 or 2")
-    return dict(tab=tab, q=q, page=page, section=section, days=days, block=block, car=car, sort=sort, min_qty=min_qty)
+    handled = args.get("handled", "")
+    if handled not in ("", "0", "1"):
+        raise _StockMgmtError("handled must be 0 or 1")
+    return dict(tab=tab, q=q, page=page, section=section, days=days, block=block, car=car, sort=sort, min_qty=min_qty, handled=handled == "1")
 
 
 def _stock_mgmt_json_body():
@@ -7222,7 +7231,7 @@ def stock_mgmt_data():
             with db.get_connection() as conn:
                 tab = params["tab"]
                 if tab == "needs":
-                    return _stock_tab_needs(conn, params["section"], params["q"], params["page"], params["block"], params["car"])
+                    return _stock_tab_needs(conn, params["section"], params["q"], params["page"], params["block"], params["car"], params["handled"])
                 if tab == "order":
                     return _stock_tab_order(conn)
                 if tab == "ordered":

@@ -77,6 +77,22 @@ class ReadingTheFile(unittest.TestCase):
         got = self.read([["nothing here"]], title="Cover", more=[("Orders", [["Item", "Qty"], ["A", 1]])])
         self.assertEqual((got["sheet"], len(got["lines"])), ("Orders", 1))
 
+    def test_the_shops_own_sheet_without_headings_is_read(self):
+        found = self.read([[datetime(2026, 3, 7)], ["SWIFT 2018 ZXI 2713 (2553) BLACK", 1], ["WAGON R 2025 2PCS 2745 (2553) BEIGE", 2],
+                           ["BRIO - 313(2234)  BLACK", "3 pcs"], [None, 6]])
+        self.assertEqual([(l["name"], l["qty"], l["ordered_on"]) for l in found["lines"]],
+                         [("SWIFT 2018 ZXI 2713 (2553) BLACK", 1, "2026-03-07"), ("WAGON R 2025 2PCS 2745 (2553) BEIGE", 2, "2026-03-07"),
+                          ("BRIO - 313(2234) BLACK", 3, "2026-03-07")])
+        self.assertEqual(found["skipped_count"], 0)                     # the total at the bottom is not an order
+        undated = self.read([["A", 1], ["B", 2]])
+        self.assertEqual([l["ordered_on"] for l in undated["lines"]], [TODAY.isoformat()] * 2)
+        later = self.read([[datetime(2026, 3, 1)], ["A", 1], [datetime(2026, 3, 9)], ["B", 2], ["A", 1]])
+        self.assertEqual([(l["name"], l["qty"], l["ordered_on"]) for l in later["lines"]],       # each date covers the rows under it
+                         [("A", 1, "2026-03-01"), ("B", 2, "2026-03-09"), ("A", 1, "2026-03-09")])
+        self.assertEqual(self.read([[datetime(2027, 1, 1)], ["A", 1]])["lines"][0]["ordered_on"], TODAY.isoformat())
+        self.refused(workbook([["A", 1, "x"]]), "headed Item")          # three columns: not the plain shape
+        self.refused(workbook([["A", "B"], ["C", 1]]), "headed Item")
+
     def test_unusable_files_say_what_to_do(self):
         import order_import
         self.refused(workbook([["Name of thing", "How many"], ["A", 1]]), "headed Item", "Quantity")

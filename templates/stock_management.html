@@ -95,6 +95,22 @@
         .quietnote { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
         .quietnote.warn { color: var(--warn-text); }
         .quietnote:empty { display: none; }
+        /* compact rows (Order list, Ordered): name and one line on the left, the main control on the right */
+        /* line 1: the name, full width; line 2: the facts on the left, the controls on the right */
+        .row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 10px; row-gap: 2px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--border); }
+        .row.ticked { grid-template-columns: auto minmax(0, 1fr) auto; }
+        .row.ticked > input[type=checkbox] { grid-row: 1 / span 2; }
+        .bin > .row:first-child { border-top: 0; }
+        .row > .name { grid-column: 1 / -1; font-weight: 700; font-size: 14px; overflow-wrap: anywhere; }
+        .row.ticked > .name { grid-column: 2 / -1; }
+        .row > .headline { margin-top: 0; font-size: 13px; }
+        .row .side { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
+        .row .stepper button { width: 36px; font-size: 18px; }
+        .row .stepper input { width: 3em; padding: 6px 2px; }
+        .row .rowmore { padding: 0 12px 8px 12px; }
+        .row + .rowmore { border-top: 0; }
+        button.icon { width: 40px; padding: 0; font-size: 18px; background: #e8eef7; color: var(--muted); }
+        .plainlink { background: none; border: 0; padding: 0; min-height: 0; padding: 6px 2px; color: var(--accent); text-decoration: underline; font: inherit; cursor: pointer; }
         details.help p { margin: 0; padding: 0 14px 12px; }
         .tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
         .search { display: flex; gap: 8px; flex: 1 1 240px; min-width: 0; }
@@ -492,14 +508,36 @@
             el("div", { class: "actions" }, [button]), detail])]);
     }
     var SECTION_ORDER = ["first", "sold", "last", "thin"];
+    // A row's less common actions sit in a panel under it, opened by a small "⋯" button at the end of the row.
+    function moreToggle(panelEl, label, hint) {
+        panelEl.style.display = "none";
+        var button = el("button", { type: "button", class: "icon", text: "\u22ef", "aria-label": "More for " + label, "aria-expanded": "false", title: hint });
+        button.addEventListener("click", function () {
+            var open = panelEl.style.display === "none";
+            panelEl.style.display = open ? "" : "none";
+            button.setAttribute("aria-expanded", open ? "true" : "false");
+        });
+        return button;
+    }
+    // Designs already on the order list or ordered need nothing more, so the lists leave them out; one quiet line says so.
+    function handledLine(hidden, s) {
+        if (!hidden || !(hidden.list + hidden.ordered)) { return null; }
+        var parts = [];
+        if (hidden.list) { parts.push(hidden.list + " on your order list"); }
+        if (hidden.ordered) { parts.push(hidden.ordered + " already ordered"); }
+        var toggle = el("button", { type: "button", class: "plainlink", text: s.handled ? "Hide them" : "Show them",
+            title: s.handled ? "Show only the designs that still need ordering" : "Also show the designs you have already put on the order list or ordered",
+            onclick: function () { s.handled = !s.handled; s.firstPages = 1; s.cars = CARS_FIRST; load(); } });
+        return el("p", { class: "quietnote", role: "status" }, [(s.handled ? "Also showing " : "Not shown: ") + parts.join(" and ") + ". ", toggle]);
+    }
     async function renderNeeds() {
         var s = ui.needs;
         var opening = !s.view;
         if (opening) { s.view = "first"; }
-        var first = await getData({ tab: "needs", section: s.view, q: s.q });
+        var first = await getData({ tab: "needs", handled: s.handled ? 1 : "", section: s.view, q: s.q });
         // with nothing to put first (a short history, or nothing urgent) the page opens on Sold out, as it used to
-        if (opening && !first.totals.first) { s.view = "sold"; first = await getData({ tab: "needs", section: "sold", q: s.q }); }
-        if (s.view === "last" && !first.settings.show_last_piece) { s.view = "sold"; first = await getData({ tab: "needs", section: "sold", q: s.q }); }
+        if (opening && !first.totals.first) { s.view = "sold"; first = await getData({ tab: "needs", handled: s.handled ? 1 : "", section: "sold", q: s.q }); }
+        if (s.view === "last" && !first.settings.show_last_piece) { s.view = "sold"; first = await getData({ tab: "needs", handled: s.handled ? 1 : "", section: "sold", q: s.q }); }
         // A search goes to the list that has results: typing a car while on Sold out jumps to Cars running thin when that is
         // where the matches are. Tapping a card never moves you, it only explains where the matches are.
         var switchedFor = "";
@@ -507,7 +545,7 @@
             s.pickView = false;
             if (s.q && first.totals[s.view] === 0) {
                 var target = SECTION_ORDER.filter(function (name) { return first.totals[name] > 0 && (name !== "last" || first.settings.show_last_piece); })[0];
-                if (target) { s.view = target; switchedFor = s.q; first = await getData({ tab: "needs", section: s.view, q: s.q }); }
+                if (target) { s.view = target; switchedFor = s.q; first = await getData({ tab: "needs", handled: s.handled ? 1 : "", section: s.view, q: s.q }); }
             }
         }
         var totals = first.totals, settings = first.settings;
@@ -531,24 +569,25 @@
             list.appendChild(el("p", { class: "quietnote warn", id: "historyNote", role: "status",
                 title: "The shop sends its sales history newest month first, so older sales are still arriving.", text: readable(first.history_note) }));
         }
+        list.appendChild(handledLine(first.hidden && first.hidden[s.view], s));
         if (switchedFor) {
             list.appendChild(el("div", { class: "notice info", style: "display:block;position:static" }, ["Nothing in the list you were on matches \u201c" + switchedFor + "\u201d, so this shows \u201c" + names[s.view] + "\u201d, which does."]));
         }
         var moreButton2 = null;
         if (s.view === "thin") {
             var rows = first.rows.slice(), page = 1, last = first;
-            while (page < s.thinPages && last.more) { page += 1; last = await getData({ tab: "needs", section: "thin", q: s.q, page: page }); rows = rows.concat(last.rows); }
+            while (page < s.thinPages && last.more) { page += 1; last = await getData({ tab: "needs", handled: s.handled ? 1 : "", section: "thin", q: s.q, page: page }); rows = rows.concat(last.rows); }
             if (!rows.length) { list.appendChild(emptyState(s.q ? "No match in Cars running thin" : "No car is running thin", s.q ? "Try a shorter search." : "Every car has a healthy share of its designs in stock.")); }
             rows.forEach(function (car) { list.appendChild(thinCard(car)); });
             if (last.more) { moreButton2 = el("button", { type: "button", class: "secondary", style: "width:100%;margin-top:6px", text: "Show more cars", title: "Add the next 100 cars to the list", onclick: function () { s.thinPages += 1; load(); } }); }
         } else if (s.view === "first") {
             var urgent = first.rows.slice(), urgentPage = 1, urgentLast = first;
-            while (urgentPage < s.firstPages && urgentLast.more) { urgentPage += 1; urgentLast = await getData({ tab: "needs", section: "first", q: s.q, page: urgentPage }); urgent = urgent.concat(urgentLast.rows); }
+            while (urgentPage < s.firstPages && urgentLast.more) { urgentPage += 1; urgentLast = await getData({ tab: "needs", handled: s.handled ? 1 : "", section: "first", q: s.q, page: urgentPage }); urgent = urgent.concat(urgentLast.rows); }
             if (!urgent.length) { list.appendChild(emptyState(s.q ? "No match in Order first" : "Nothing needs ordering first", s.q ? "Try a shorter search, or tap another list above." : "No design that sells repeatedly is down to its last piece or sold out.")); }
             else { firstGroups(urgent).forEach(function (group) { list.appendChild(firstSection(group)); }); }
             if (urgentLast.more) { moreButton2 = el("button", { type: "button", class: "secondary", style: "width:100%;margin-top:6px", text: "Show more designs (" + (urgentLast.total - urgent.length) + " more)", title: "Add the next 100 designs to the list", onclick: function () { s.firstPages += 1; load(); } }); }
         } else {
-            var data = await loadCars({ tab: "needs", section: s.view, q: s.q }, first, s.cars);
+            var data = await loadCars({ tab: "needs", handled: s.handled ? 1 : "", section: s.view, q: s.q }, first, s.cars);
             if (!data.groups.length) {
                 var other = SECTION_ORDER.filter(function (name) { return name !== s.view && totals[name] > 0 && (name !== "last" || settings.show_last_piece); });
                 var hint = s.q && other.length ? "There are matches in \u201c" + names[other[0]] + "\u201d. Tap that list above to see them." : "Try a shorter search.";
@@ -668,7 +707,8 @@
                 el("button", { type: "button", class: "", text: "Mark all as ordered", title: "Move every item on this list to the Ordered tab", onclick: function () { placeOrders({ all: true, expected_date: expected.value || null }); } })]));
         }
         data.groups.forEach(function (group) {
-            var box = el("div", { class: "bin" }, [el("div", { class: "car", style: "padding:10px 14px;background:#f8fafd" }, [el("b", { text: group.name }), el("span", { text: group.items.length + (group.items.length === 1 ? " item" : " items") })])]);
+            parts.push(el("div", { class: "heading" }, [group.name, el("small", { text: group.items.length + (group.items.length === 1 ? " item" : " items") })]));
+            var box = el("div", { class: "bin" });
             group.items.forEach(function (item) {
                 var tick = el("input", { type: "checkbox", "aria-label": "Tick " + item.item_name, title: "Tick to include this item in 'Mark ticked as ordered'" });
                 ticks[item.item_key] = tick;
@@ -677,21 +717,25 @@
                     var result = await send("/draft", { action: "update", item_key: item.item_key, qty: parseInt(qty.input.value, 10) });
                     if (result.ok) { say("Saved."); } else { say(result.data.error || "Could not save.", true); load(); }
                 });
-                var noteInput = el("input", { type: "text", class: "wide", maxlength: "200", value: item.note, placeholder: "Note (optional)", "aria-label": "Note", title: "A short note that is added to the copied text, for example a colour" });
+                var noteInput = el("input", { type: "text", class: "wide", maxlength: "200", value: item.note, placeholder: "Note, for example a colour", "aria-label": "Note", title: "A short note that is added to the copied text" });
                 noteInput.addEventListener("change", async function () {
                     var result = await send("/draft", { action: "update", item_key: item.item_key, note: noteInput.value });
                     if (result.ok) { say("Saved."); } else { say(result.data.error || "Could not save.", true); }
                 });
-                box.appendChild(el("div", { class: "item" }, [
-                    el("div", { style: "display:flex;gap:12px;align-items:flex-start" }, [tick, el("div", { class: "name", text: item.item_name })]),
-                    el("div", { class: "headline" }, [el("span", { class: "status" + (item.in_stock ? "" : " bad"), text: item.in_stock ? item.in_stock + " in stock now" : "none in stock" }),
-                        item.sold_90 === null || item.sold_90 === undefined ? "" : " \u00b7 sold " + item.sold_90 + " in 90 days",
-                        item.has_open_order ? el("span", { class: "tag", text: "Already ordered", title: "An earlier order for this item has not arrived yet" }) : null]),
-                    el("div", { class: "actions" }, [qty.box, el("div", { class: "grow" }), el("button", { type: "button", class: "secondary", text: "Remove", title: "Take this item off the order list", onclick: async function () {
+                var noteBox = el("div", { class: "rowmore", style: item.note ? "" : "display:none" }, [noteInput]);
+                var addNote = item.note ? null : el("button", { type: "button", class: "plainlink", text: "add note", title: "Add a short note, for example a colour",
+                    onclick: function () { noteBox.style.display = ""; addNote.style.display = "none"; noteInput.focus(); } });
+                var status = item.in_stock ? item.in_stock + " in stock" : "none in stock";
+                box.appendChild(el("div", { class: "row ticked" }, [tick, el("div", { class: "name", text: item.item_name }),
+                        el("div", { class: "headline" }, [el("span", { class: "status" + (item.in_stock ? "" : " bad"), text: status }),
+                            item.sold_90 === null || item.sold_90 === undefined ? "" : " \u00b7 sold " + item.sold_90 + " in 90 days",
+                            item.has_open_order ? el("span", { class: "tag", text: "Already ordered", title: "An earlier order for this item has not arrived yet" }) : null,
+                            addNote ? " \u00b7 " : "", addNote]),
+                    el("div", { class: "side" }, [qty.box, el("button", { type: "button", class: "icon", text: "\u2715", "aria-label": "Remove " + item.item_name, title: "Take this item off the order list", onclick: async function () {
                         var result = await send("/draft", { action: "remove", item_key: item.item_key });
                         if (result.ok) { load(); } else { say(result.data.error || "Could not remove.", true); }
-                    } })]),
-                    el("div", { class: "actions" }, [noteInput])]));
+                    } })])]));
+                box.appendChild(noteBox);
             });
             parts.push(box);
         });
@@ -736,7 +780,7 @@
         input.addEventListener("change", function () { chooseOrderFile(input.files[0]); input.value = ""; });
         return el("div", { class: "bar" }, [
             el("div", { class: "grow meta", text: "Ordered something without this page? Import it so it is followed here too." }),
-            el("button", { type: "button", id: "importBtn", text: "Import from Excel", title: "Choose an .xlsx file with an Item column and a Quantity column. You check it before anything is saved.", onclick: function () { input.click(); } }),
+            el("button", { type: "button", id: "importBtn", text: "Import from Excel", title: "Choose your order sheet (.xlsx): the date at the top, then each design and how many. You check it before anything is saved.", onclick: function () { input.click(); } }),
             el("button", { type: "button", class: "secondary", text: "Blank sheet", title: "Download an empty Excel sheet with the right headings, to type your orders into", onclick: function () { window.location.href = BASE + "/export?what=template"; } }),
             input]);
     }
@@ -826,6 +870,7 @@
                 el("button", { type: "button", class: "secondary", text: "Undo", disabled: !data.can_undo, title: "Undo your last order action", onclick: undo })]),
             importControls()];
         if (!data.open.length) { parts.push(emptyState("No open orders", "Orders you mark as ordered will appear here.")); }
+        var openBox = el("div", { class: "bin" });
         data.open.forEach(function (order) {
             var date = el("input", { type: "date", min: "2020-01-01", value: order.expected_date || "", "aria-label": "Expected date", title: "When you expect this to arrive" });
             var received = stepper(order.qty_ordered, "Quantity received", "How many actually arrived");
@@ -834,39 +879,50 @@
                 if (result.ok) { say(done); load(); } else { say(result.data.error || "Could not save.", true); }
             };
             var age = order.age_days === 0 ? "today" : order.age_days + (order.age_days === 1 ? " day ago" : " days ago");
-            var chips = [chip("ordered " + age, "plain", "Placed on " + when(order.ordered_on)), order.expected_date ? chip("expected " + when(order.expected_date), order.overdue ? "bad" : "plain", "Expected arrival date") : null,
-                order.overdue ? chip("Overdue", "bad", "The expected date has passed") : null,
-                order.linked === false ? chip("mark received yourself", "warn", "The website does not know a design with this name, so it cannot see it arrive") : null];
-            parts.push(el("div", { class: "bin" }, [el("div", { class: "item" }, [
-                el("div", { class: "name", text: order.item_name + " × " + order.qty_ordered }),
-                el("div", { class: "chips" }, chips),
-                order.note ? el("div", { class: "meta", text: order.note }) : null,
-                el("div", { class: "actions" }, [el("label", { class: "inline", title: received.input.title }, ["Arrived", received.box]), el("button", { type: "button", class: "", text: "Mark received", title: "Record that this arrived, with the quantity shown", onclick: function () {
-                    act({ action: "receive", id: order.id, qty_received: parseInt(received.input.value, 10) }, "Marked as received."); } })]),
-                el("div", { class: "actions" }, [date, el("button", { type: "button", class: "secondary", text: "Save date", title: "Save the expected date", onclick: function () {
+            var line = [el("span", { title: "Placed on " + when(order.ordered_on), text: "ordered " + age })];
+            if (order.expected_date) { line.push(" \u00b7 ", el("span", { class: order.overdue ? "status bad" : "", text: (order.overdue ? "late, expected " : "expected ") + whenShort(order.expected_date) })); }
+            if (order.linked === false) { line.push(" \u00b7 ", el("span", { class: "status", title: "The website does not know a design with this name, so it cannot see it arrive", text: "mark received yourself" })); }
+            if (order.note) { line.push(" \u00b7 " + order.note); }
+            var extra = el("div", { class: "rowmore" });
+            openBox.appendChild(el("div", { class: "row" }, [
+                el("div", { class: "name", text: order.item_name + " \u00d7 " + order.qty_ordered }), el("div", { class: "headline" }, line),
+                el("div", { class: "side" }, [el("button", { type: "button", text: "Received", title: "All " + order.qty_ordered + " arrived. If only part came, use \u22ef", onclick: function () {
+                    act({ action: "receive", id: order.id, qty_received: order.qty_ordered }, "Marked as received."); } }), moreToggle(extra, order.item_name, "More: only part came, expected date, cancel")])]));
+            openBox.appendChild(extra);
+            extra.append.apply(extra, [
+                el("div", { class: "actions", style: "margin-top:0" }, [el("label", { class: "inline", title: received.input.title }, ["Only part came:", received.box]),
+                    el("button", { type: "button", class: "secondary", text: "Save", title: "Record that this many arrived", onclick: function () {
+                        act({ action: "receive", id: order.id, qty_received: parseInt(received.input.value, 10) }, "Marked as received."); } })]),
+                el("div", { class: "actions" }, [el("label", { class: "inline", title: date.title }, ["Expected", date]), el("button", { type: "button", class: "secondary", text: "Save date", title: "Save the expected date", onclick: function () {
                     act({ action: "expected", id: order.id, expected_date: date.value || null }, "Date saved."); } }),
                     el("div", { class: "grow" }),
                     el("button", { type: "button", class: "btn-delete", text: "Cancel order", title: "Cancel this order (you can undo it right after)", onclick: function () {
-                        if (window.confirm("Cancel the order for " + order.item_name + "?")) { act({ action: "cancel", id: order.id }, "Order cancelled."); } } })])])]));
+                        if (window.confirm("Cancel the order for " + order.item_name + "?")) { act({ action: "cancel", id: order.id }, "Order cancelled."); } } })])]);
         });
+        if (data.open.length) { parts.push(openBox); }
         var more = moreButton(data, function () { ui.ordered.page += 1; load(); });
         if (more) { parts.push(more); }
         parts.push(el("div", { class: "heading" }, ["Received in the last 30 days"]));
         if (!data.recent.length) { parts.push(el("div", { class: "meta", text: "Nothing received yet." })); }
+        var recentBox = el("div", { class: "bin" });
         data.recent.forEach(function (order) {
             var missing = order.qty_ordered - order.qty_received;
             var put = async function (action, done) {
                 var result = await send("/orders", { action: action, id: order.id });
                 if (result.ok) { await load(); say(done); } else { say(result.data.error || "Could not change it.", true); }
             };
-            parts.push(el("div", { class: "bin" }, [el("div", { class: "item" }, [el("div", { class: "name", text: order.item_name }),
-                el("div", { class: "meta", text: "Received " + when(order.received_on) + ": " + order.qty_received + " (ordered " + order.qty_ordered + ")" }),
-                missing > 0 ? el("div", { class: "chips" }, [chip("only " + order.qty_received + " of " + order.qty_ordered + " seen arriving", "warn", "The stock went up by less than you ordered")]) : null,
-                el("div", { class: "actions" }, [
-                    missing > 0 ? el("button", { type: "button", text: "Keep waiting for the other " + missing, title: "Opens an order again for the pieces still missing", onclick: function () { put("rest", "Still waiting for " + missing + "."); } }) : null,
-                    el("button", { type: "button", class: "secondary", text: "Not arrived", title: "It was not a delivery (for example a customer's return): put the whole order back as open", onclick: function () {
-                        if (window.confirm("Put the order for " + order.item_name + " back as not arrived?")) { put("reopen", "The order is open again."); } } })])])]));
+            var line = ["received " + whenShort(order.received_on) + ": " + order.qty_received + " of " + order.qty_ordered];
+            if (missing > 0) { line = [el("span", { class: "status", title: "The stock went up by less than you ordered", text: "only " + order.qty_received + " of " + order.qty_ordered + " came" }), " \u00b7 " + whenShort(order.received_on)]; }
+            var extra = el("div", { class: "rowmore" }, [el("div", { class: "actions", style: "margin-top:0" }, [
+                el("button", { type: "button", class: "secondary", text: "Not arrived", title: "It was not a delivery (for example a customer's return): put the whole order back as open", onclick: function () {
+                    if (window.confirm("Put the order for " + order.item_name + " back as not arrived?")) { put("reopen", "The order is open again."); } } })])]);
+            recentBox.appendChild(el("div", { class: "row" }, [
+                el("div", { class: "name", text: order.item_name }), el("div", { class: "headline" }, line),
+                el("div", { class: "side" }, [missing > 0 ? el("button", { type: "button", text: "Wait for " + missing, title: "Opens an order again for the pieces still missing", onclick: function () { put("rest", "Still waiting for " + missing + "."); } }) : null,
+                    moreToggle(extra, order.item_name, "More: it did not really arrive")])]));
+            recentBox.appendChild(extra);
         });
+        if (data.recent.length) { parts.push(recentBox); }
         parts.push(note("How orders are followed", "This is a reminder list, not accounting. When the stock of an ordered item goes up, its order is marked received by itself, using the actual increase. That can be only part of an order, or not a delivery at all (a customer bringing one back), so check the list below: you can keep waiting for the rest, or say it has not arrived. Change the expected date or cancel an order any time; Undo takes back your last action."));
         panel.replaceChildren.apply(panel, parts);
     }

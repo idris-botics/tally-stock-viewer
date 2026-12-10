@@ -161,9 +161,56 @@ def read_orders(data, today):
                     raise ImportProblem("The sheet has headings but no orders under them.")
                 return {"sheet": sheet.title, "columns": headings, "lines": lines, "skipped": skipped[:MAX_SKIPPED_SHOWN],
                         "skipped_count": len(skipped)}
+        plain = _read_plain(book.worksheets[0], today) if book.worksheets else None
+        if plain is not None:
+            return plain
         raise ImportProblem("Could not find the headings. The sheet needs one column headed Item and one headed Quantity.")
     finally:
         book.close()
+
+
+def _read_plain(sheet, today):
+    """The shop's usual order sheet, without headings: the order date alone on a row, then one row per design with its
+    name and how many, and the total at the bottom with no name. A date row applies to the rows under it. None when any
+    row does not fit this shape, so a sheet that is something else is never half read."""
+    lines, skipped, ordered_on = [], [], None
+    for number, row in enumerate(_rows(sheet), start=1):
+        cells = [value for value in row if value not in (None, "") and not (isinstance(value, str) and not value.strip())]
+        if not cells:
+            continue
+        if number > MAX_ROWS:
+            raise ImportProblem(f"The sheet has more than {MAX_ROWS} rows. Split it into smaller files.")
+        if len(cells) > 2:
+            return None
+        first = cells[0]
+        if len(cells) == 1 and parse_date(first) is not None:
+            ordered_on = parse_date(first)
+            continue
+        if len(cells) == 1 and not isinstance(first, str) and _quantity(first) is not None:
+            continue                                                   # the total, with no name
+        if not isinstance(first, str) or parse_date(first) is not None:
+            return None
+        name = " ".join(first.split())
+        if _NOT_ITEMS.fullmatch(name):
+            continue
+        qty = _quantity(cells[1]) if len(cells) == 2 else None
+        if qty is None and len(cells) == 2 and isinstance(cells[1], str) and _QTY_TEXT.fullmatch(cells[1]) is None:
+            return None                                                # two words side by side: headings we do not know
+        if len(name) > MAX_NAME or qty is None:
+            skipped.append({"row": number, "why": "the name is too long" if len(name) > MAX_NAME else f"no usable quantity for {name[:60]}"})
+            continue
+        warnings, day = [], ordered_on
+        if day and day > today:
+            warnings.append("the order date is in the future, so today is used")
+            day = None
+        lines.append({"row": number, "name": name, "qty": qty, "ordered_on": (day or today).isoformat(), "expected_date": None,
+                      "note": "", "warnings": warnings})
+        if len(lines) > MAX_ORDERS:
+            raise ImportProblem(f"The sheet has more than {MAX_ORDERS} order lines. Split it into smaller files.")
+    if not lines:
+        return None
+    return {"sheet": sheet.title, "columns": {}, "lines": _add_together(lines), "skipped": skipped[:MAX_SKIPPED_SHOWN],
+            "skipped_count": len(skipped)}
 
 
 def _add_together(lines):

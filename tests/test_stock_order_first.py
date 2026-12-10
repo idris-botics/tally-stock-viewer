@@ -39,7 +39,8 @@ class OrderFirst(V2Base):
         self.sql("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-19T05:00:00')",
                  (self.a(1).upper(), self.a(1)))
         self.app_module._stock_mgmt_cache_clear()
-        rows = self.get("first")["rows"]
+        self.assertEqual(self.names(self.get("first")), [self.a(1, "CARB"), self.a(2, "CARB"), self.a(2)])     # ordered: left out
+        rows = self.get("first", handled="1")["rows"]
         self.assertEqual([r["item_name"] for r in rows], [self.a(1, "CARB"), self.a(2, "CARB"), self.a(2), self.a(1)])
         self.assertIsNotNone(rows[-1]["open_order"])
         self.assertEqual([r["car"] for r in rows], ["CARB", "CARB", "CARA", "CARA"])
