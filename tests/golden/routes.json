@@ -56,9 +56,9 @@
   "type": "application/json"
  },
  "admin_locked GET /admin/stock_mgmt": {
-  "body": "eca73947b0",
+  "body": "3c248c38ac",
   "cache": "",
-  "len": 82521,
+  "len": 81534,
   "location": "",
   "status": 200,
   "type": "text/html"
@@ -1000,9 +1000,9 @@
   "type": "application/json"
  },
  "admin_unlocked GET /admin/stock_mgmt": {
-  "body": "eca73947b0",
+  "body": "3c248c38ac",
   "cache": "",
-  "len": 82521,
+  "len": 81534,
   "location": "",
   "status": 200,
   "type": "text/html"

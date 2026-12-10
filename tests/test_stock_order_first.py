@@ -30,7 +30,7 @@ class OrderFirst(V2Base):
         self.assertEqual([(r["in_stock"], r["sold"], r["window_days"]) for r in data["rows"]], [(0, 3, 90), (1, 3, 90)])
         self.assertEqual(data["totals"]["first"], 2)
 
-    def test_best_sellers_first_across_cars_and_ordered_ones_last(self):
+    def test_best_sellers_first_across_cars_and_ordered_ones_keep_their_place(self):
         self.repeat(self.a(1), 12, 10)
         self.repeat(self.a(2), 4, 10)
         self.repeat(self.a(1, "CARB"), 8, 10)
@@ -40,9 +40,21 @@ class OrderFirst(V2Base):
                  (self.a(1).upper(), self.a(1)))
         self.app_module._stock_mgmt_cache_clear()
         rows = self.get("first")["rows"]
-        self.assertEqual([r["item_name"] for r in rows], [self.a(1, "CARB"), self.a(2, "CARB"), self.a(2), self.a(1)])
-        self.assertIsNotNone(rows[-1]["open_order"])
-        self.assertEqual([r["car"] for r in rows], ["CARB", "CARB", "CARA", "CARA"])
+        self.assertEqual([r["item_name"] for r in rows], [self.a(1), self.a(1, "CARB"), self.a(2, "CARB"), self.a(2)])     # the page greys it in place
+        self.assertIsNotNone(rows[0]["open_order"])
+        self.assertEqual([r["car"] for r in rows], ["CARA", "CARB", "CARB", "CARA"])
+
+    def test_each_design_says_what_kind_of_product_it_is(self):
+        kind = self.app_module._stock_kind
+        cases = {("SWIFT 2018 ZXI 2713 (2553) BLACK", "SWIFT (08)(OLD)"): "Seat covers",
+                 ("BALENO 22 BLACK-BLACK 7D MAT", "BALENO"): "Mats", ("CAR FLOORING -AMEO 6602(BLACK)", "AMEO FOOT MAT"): "Mats",
+                 ("CURTAINS - SONET", "CURTAINS"): "Curtains", ("G-FOX SIZE-3", "BODYCOVER REFLECTION"): "Body covers",
+                 ("RADAM LEATHER WRAP - CIAZ (BLACK)", "RADAM LEATHER WRAP"): "Steering covers",
+                 ("JOPASU CAR DUSTER", "JOPASU"): "Accessories", ("DUSTER (WA) 2713(2553) BLACK", "DUSTER (WA)"): "Seat covers"}
+        for (name, car), expected in cases.items():
+            self.assertEqual(kind(name, car), expected, name)
+        self.repeat(self.a(1), 5, 10)
+        self.assertEqual(self.get("first")["rows"][0]["kind"], "Seat covers")
 
     def test_inside_a_group_recent_sales_count_more_than_old_ones(self):
         self.repeat(self.a(1), 5, 80)                                            # five units, all more than 80 days ago

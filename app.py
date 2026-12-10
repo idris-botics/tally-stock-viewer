@@ -6548,6 +6548,30 @@ def _stock_open_orders(conn):
     return found
 
 
+# What kind of product a design is, from its name and its group in Tally (the "car" above it). Tally's own stock categories are
+# mostly the seat-cover range (Pearl, Ruby, Napa ...) and are filed inconsistently (many body covers sit under Accessories), so the
+# name and group are used instead. Checked on 10 Dec 2026 against the laptop Tally's 13,988 categorised items: agrees about 93% of
+# the time, and most of the rest are items Tally files oddly (car flooring under a seat-cover range, body covers under Accessories).
+STOCK_KINDS = (
+    ("Curtains", re.compile(r"CURTAIN")),
+    ("Body covers", re.compile(r"BODY ?COVER|B/COVER")),
+    ("Steering covers", re.compile(r"STEERING|STG COVER|\bSTC\b|LEATHER WRAP")),
+    ("Mats", re.compile(r"\bMATS?\b|MATTING|GRASS|7 ?'? ?D\b|\b[57] ?X\b|FLOOR|FOOT ?MAT|TRAY")),
+    ("Accessories", re.compile(r"TOWEL|PERFUME|FRESH|\bLED\b|SPEAKER|ORGANI[SZ]ER|NECK ?REST|CUSHION|PILLOW|CAR DUSTER|MUD ?FLAP|CABLE|"
+                               r"BRUSH|MICRO ?FIB|POLISH|WAX|COMPOUND|DAMPENING|ROLLER|WIPE|SEAT ?BELT|JOPASU|ACCESSOR")),
+)
+STOCK_KIND_DEFAULT = "Seat covers"
+STOCK_KIND_ORDER = (STOCK_KIND_DEFAULT,) + tuple(name for name, _ in STOCK_KINDS)
+
+
+def _stock_kind(name, car):
+    text = f"{name or ''} | {car or ''}".upper()
+    for kind, pattern in STOCK_KINDS:
+        if pattern.search(text):
+            return kind
+    return STOCK_KIND_DEFAULT
+
+
 def _stock_car_of(item_key, catalogue):
     """The car an item is listed under on the Needs restocking tab: the first car in the hierarchy that has it."""
     entry = catalogue["items"].get(item_key)
@@ -6866,7 +6890,9 @@ def _stock_needs_compute(conn, settings):
     def make_row(key, name, sold, window_days, last, since, car=None):
         entry = catalogue["items"].get(key)
         recent, repeat = (sales.get(key) or {}).get("n90", 0), (sales.get(key) or {}).get("repeat", False)
-        return {"item_key": key, "item_name": entry[0] if entry else name or key, "car": car or _stock_car_of(key, catalogue), "sold": sold,
+        car = car or _stock_car_of(key, catalogue)
+        item_name = entry[0] if entry else name or key
+        return {"item_key": key, "item_name": item_name, "car": car, "kind": _stock_kind(item_name, car), "sold": sold,
                 "window_days": window_days, "last_sold": last, "sold_out_since": since, "open_order": orders.get(key),
                 "on_order_list": key in on_list, "suggested_qty": suggested(key), "in_stock": on_hand(key), "sold_90": recent,
                 "repeat_90": repeat, "again_percent": again_percent(recent, repeat), "last_year": last_year.get(key),
@@ -6880,7 +6906,8 @@ def _stock_needs_compute(conn, settings):
         """The day it ran out: seen by this site, else rebuilt from the records."""
         return zero_events.get(key, (None, None))[1] or out_days.get(key)
 
-    # 0. order first: sells repeatedly (on different days) and has one piece or none. One flat list, best sellers first; already ordered ones last.
+    # 0. order first: sells repeatedly (on different days) and has one piece or none. Best sellers first; an ordered one keeps its place
+    # (the page greys it and groups the list by kind of product).
     first_keys = [key for key, rec in sales.items() if rec["n90"] >= settings["first_min_sold"] and rec["repeat"] and on_hand(key) <= 1]
     recency = _stock_recency_weight(conn, first_keys, today)
 
@@ -6894,7 +6921,7 @@ def _stock_needs_compute(conn, settings):
     first_rows = []
     for key in first_keys:                                                                       # one big bill is not steady selling: repeat is required
         rec = sales[key]
-        first_rows.append(((key in orders, -_stock_first_tier(rec["n90"]), -likely(key), -rec["n90"], on_hand(key), -_ordinal(rec["last"]), key),
+        first_rows.append(((-_stock_first_tier(rec["n90"]), -likely(key), -rec["n90"], on_hand(key), -_ordinal(rec["last"]), key),
                            (key, rec["name"] or (state[key][0] if key in state else None), rec["n90"], 90, rec["last"],
                             None if key in state else out_day(key), _stock_car_of(key, catalogue))))
     first_rows.sort(key=lambda pair: pair[0])

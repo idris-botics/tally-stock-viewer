@@ -396,8 +396,6 @@
     }
     // A design already on the order list or ordered stays in the list, greyed and without buttons, until its stock comes in.
     function handled(row) { return !!(row.on_order_list || row.open_order); }
-    // the designs that still need ordering first, the greyed ones after them (each part keeps its order)
-    function toDoFirst(rows) { return rows.filter(function (r) { return !handled(r); }).concat(rows.filter(handled)); }
     function needsItem(row, status, bad, facts, chips) {
         function build() {
             if (handled(row)) {
@@ -405,7 +403,7 @@
                     [el("div", { class: "name", text: row.item_name }), headline(status, bad, facts, row)]);
             }
             var box = el("div", { class: "item" }, [el("div", { class: "name", text: row.item_name }), headline(status, bad, facts, row),
-                itemActions(row, function () { box.replaceWith(build()); }), details(chips)]);
+                itemActions(row, function () { var next = build(); box.replaceWith(next); next.dispatchEvent(new Event("stockadded", { bubbles: true })); }), details(chips)]);
             return box;
         }
         return build();
@@ -428,40 +426,35 @@
     function lastRow(row) {
         return needsItem(row, "only 1 left", false, soldText(row), [lastSoldChip(row), againChip(row)]);
     }
-    // Order first is shown in groups by recent sales, each saying once what happened to designs like these before.
-    var FIRST_GROUPS = [{ low: 10, title: "Sold 10 or more in 90 days", label: "10 or more" }, { low: 5, title: "Sold 5 to 9 in 90 days", label: "5 to 9" },
-        { low: 3, title: "Sold 3 or 4 in 90 days", label: "3 or 4" }, { low: 1, title: "Sold 2 in 90 days", label: "2" }];
-    function firstGroups(rows) {
-        var groups = FIRST_GROUPS.map(function (g) { return { title: g.title, label: g.label, rows: [] }; });
-        var ordered = { title: "Already ordered", label: null, rows: [] };
-        rows.forEach(function (row) {
-            if (row.open_order) { ordered.rows.push(row); return; }
-            for (var i = 0; i < FIRST_GROUPS.length; i++) { if (row.sold >= FIRST_GROUPS[i].low) { groups[i].rows.push(row); return; } }
+    // Order first is grouped by kind of product (seat covers, mats, curtains ...); inside a group the best sellers come first.
+    // A design already on the order list or ordered stays in its place, greyed.
+    var KIND_ORDER = ["Seat covers", "Mats", "Curtains", "Body covers", "Steering covers", "Accessories"];
+    function firstKinds(rows) {
+        var groups = {};
+        rows.forEach(function (row) { var kind = row.kind || "Seat covers"; (groups[kind] = groups[kind] || []).push(row); });
+        var names = KIND_ORDER.filter(function (k) { return groups[k]; }).concat(Object.keys(groups).filter(function (k) { return KIND_ORDER.indexOf(k) < 0; }));
+        return names.map(function (kind) {
+            var rows = groups[kind], count = rows.length, id = "first|" + kind;
+            var note = el("span", {}), pill = el("span", {});
+            function counts() {          // how many are still to order; set again when one is added
+                var waiting = rows.filter(function (row) { return !handled(row); }).length;
+                note.textContent = waiting === count ? "" : (count - waiting) + " already on the list or ordered";
+                note.style.display = note.textContent ? "" : "none";
+                pill.className = "pill" + (waiting ? " bad" : "");
+                pill.textContent = String(waiting);
+                pill.title = waiting + " still to order, of " + count;
+            }
+            counts();
+            var box = el("details", { class: "bin", title: "Tap to show or hide these designs" }, [
+                el("summary", {}, [el("span", { class: "caret" }), el("div", { class: "car" }, [el("b", { text: kind }), note]), pill]),
+                el("div", { class: "inner" })]);
+            box.addEventListener("stockadded", counts);
+            var inner = box.querySelector(".inner");
+            function fill() { if (!inner.firstChild) { rows.forEach(function (row) { inner.appendChild(firstRow(row)); }); } }
+            if (ui.open[id] === true || (ui.needs.q && ui.open[id] !== false)) { fill(); box.setAttribute("open", ""); }      // closed at first; open after a search
+            box.addEventListener("toggle", function () { ui.open[id] = box.open; if (box.open) { fill(); } });
+            return box;
         });
-        groups.forEach(function (g) { g.rows = toDoFirst(g.rows); });
-        return groups.concat([ordered]).filter(function (g) { return g.rows.length; });
-    }
-    function addGroupButton(group) {
-        var waiting = group.rows.filter(function (row) { return !handled(row); });
-        if (!group.label) { return null; }
-        if (!waiting.length) { return el("div", { class: "meta", text: "All of these are on your order list." }); }
-        var button = el("button", { type: "button", class: "secondary addgroup", text: "Add " + (waiting.length === 1 ? "this design" : "these " + waiting.length) + " to the order list",
-            title: "Puts them on your order list with the suggested quantities. You can change or remove any of them there." });
-        button.addEventListener("click", async function () {
-            if (!window.confirm("Add " + waiting.length + (waiting.length === 1 ? " design" : " designs") + " to the order list with the suggested quantities?")) { return; }
-            button.disabled = true;
-            var result = await send("/draft", { action: "add_many", items: waiting.map(function (row) { return { item_name: row.item_name, qty: row.suggested_qty }; }) });
-            if (!result.ok) { button.disabled = false; say(result.data.error || "Could not add.", true); return; }
-            await load();
-            say(result.data.added + (result.data.added === 1 ? " design" : " designs") + " added to the order list. Check the quantities on the Order list tab.");
-        });
-        return button;
-    }
-    function firstSection(group) {
-        return el("div", { class: "firstgroup" }, [
-            el("div", { class: "heading" }, [group.title, el("small", { text: group.rows.length + (group.rows.length === 1 ? " design" : " designs") })]),
-            el("div", { style: "margin-bottom:8px" }, [addGroupButton(group)]),
-            el("div", { class: "bin" }, group.rows.map(firstRow))]);
     }
     function groupsOf(rows) {
         var groups = [], index = {};
@@ -486,7 +479,7 @@
         var inner = details.querySelector(".inner");
         function fill() {      // the rows are built only when a car is opened, so a long list stays quick on a phone
             if (inner.firstChild) { return; }
-            toDoFirst(group.rows).forEach(function (row) { inner.appendChild(view === "last" ? lastRow(row) : soldRow(row)); });
+            group.rows.forEach(function (row) { inner.appendChild(view === "last" ? lastRow(row) : soldRow(row)); });
         }
         if (isOpen) { fill(); details.setAttribute("open", ""); }
         details.addEventListener("toggle", function () { ui.open[id] = details.open; if (details.open) { fill(); } });
@@ -589,10 +582,10 @@
             if (last.more) { moreButton2 = el("button", { type: "button", class: "secondary", style: "width:100%;margin-top:6px", text: "Show more cars", title: "Add the next 100 cars to the list", onclick: function () { s.thinPages += 1; load(); } }); }
         } else if (s.view === "first") {
             var urgent = first.rows.slice(), urgentPage = 1, urgentLast = first;
-            while (urgentPage < s.firstPages && urgentLast.more) { urgentPage += 1; urgentLast = await getData({ tab: "needs", section: "first", q: s.q, page: urgentPage }); urgent = urgent.concat(urgentLast.rows); }
+            // the groups start closed, so the whole list is loaded at once
+            while (urgentPage < 20 && urgentLast.more) { urgentPage += 1; urgentLast = await getData({ tab: "needs", section: "first", q: s.q, page: urgentPage }); urgent = urgent.concat(urgentLast.rows); }
             if (!urgent.length) { list.appendChild(emptyState(s.q ? "No match in Order first" : "Nothing needs ordering first", s.q ? "Try a shorter search, or tap another list above." : "No design that sells repeatedly is down to its last piece or sold out.")); }
-            else { firstGroups(urgent).forEach(function (group) { list.appendChild(firstSection(group)); }); }
-            if (urgentLast.more) { moreButton2 = el("button", { type: "button", class: "secondary", style: "width:100%;margin-top:6px", text: "Show more designs (" + (urgentLast.total - urgent.length) + " more)", title: "Add the next 100 designs to the list", onclick: function () { s.firstPages += 1; load(); } }); }
+            else { firstKinds(urgent).forEach(function (group) { list.appendChild(group); }); }
         } else {
             var data = await loadCars({ tab: "needs", section: s.view, q: s.q }, first, s.cars);
             if (!data.groups.length) {
