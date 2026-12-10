@@ -7,13 +7,16 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='shared.css') }}">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
-        /* Same look as Manage Accounts and the System panel: light page, white rounded panels, blue buttons, small pills. */
+        /* The same look as Train Matches: pale page, white rounded panels, light-blue buttons in lists, solid blue only for the
+           main action, small pill tabs, small uppercase headings. */
         :root {
-            --bg: #f3f6fb;
+            --bg: #f4f7fb;
             --panel: #ffffff;
-            --text: #132238;
-            --muted: #5d6b82;
-            --border: #d9e2ec;
+            --text: #14213d;
+            --muted: #607086;
+            --border: #d6e0ea;
+            --accent-2: #1d4ed8;
+            --soft: #dbeafe;
             --success-bg: #e8f5e9;
             --success-text: #276749;
             --error-bg: #fdecea;
@@ -28,27 +31,38 @@
             font-size: 15px;
             color: var(--text);
             background:
-                radial-gradient(circle at top left, rgba(31, 111, 235, 0.14), transparent 24%),
-                radial-gradient(circle at top right, rgba(20, 184, 166, 0.12), transparent 20%),
+                radial-gradient(circle at top left, rgba(15, 118, 110, 0.14), transparent 26%),
+                radial-gradient(circle at top right, rgba(29, 78, 216, 0.12), transparent 22%),
                 var(--bg);
+            background-attachment: fixed;          /* a long list must not stretch the corner glow over the whole page */
         }
         .page { max-width: 1000px; margin: 0 auto; padding: 28px 20px 40px; }
-        .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 18px; box-shadow: 0 14px 40px rgba(19, 34, 56, 0.08); margin-bottom: 16px; }
+        .header { margin-bottom: 18px; }
+        .header h1 { margin: 0 0 8px; font-size: 34px; }
+        .header p { margin: 0; color: var(--muted); }
+        .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 18px; padding: 20px; box-shadow: 0 14px 40px rgba(20, 33, 61, 0.08); margin-bottom: 16px; }
         .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; position: sticky; top: 8px; z-index: 40; background: rgba(255, 255, 255, 0.92); backdrop-filter: blur(8px); border: 1px solid var(--border); border-radius: 14px; padding: 10px 14px; margin-bottom: 16px; box-shadow: 0 8px 24px rgba(19, 34, 56, 0.08); }
         .topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-        .link-button { padding: 11px 14px; border-radius: 10px; border: 1px solid var(--border); background: #f8fafc; color: var(--accent); font-size: 14px; font-weight: 700; text-decoration: none; display: inline-flex; justify-content: center; align-items: center; cursor: pointer; min-height: 44px; }
+        .link-button { padding: 11px 14px; border-radius: 12px; border: 1px solid var(--border); background: #f8fafc; color: var(--accent-2); font-size: 14px; font-weight: 700; text-decoration: none; display: inline-flex; justify-content: center; align-items: center; cursor: pointer; min-height: 44px; }
         .link-button:hover { background: #eef2f7; }
         .role-indicator { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; color: var(--muted); padding: 0 2px; }
         h1 { margin: 0 0 6px; font-size: 24px; }
         .muted { color: var(--muted); font-size: 13px; }
         label { font-weight: 700; color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; display: block; margin-bottom: 6px; }
         label.inline { display: inline-flex; align-items: center; gap: 8px; text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); margin: 0; }
-        input, button, select { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); font-size: 14px; font-family: inherit; min-height: 44px; }
+        input, button, select { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); font-size: 14px; font-family: inherit; min-height: 44px; }
         input, select { background: #fff; color: var(--text); max-width: 100%; }
         input[type=text].wide { width: 100%; }
         input[type=checkbox] { width: 24px; height: 24px; min-height: 0; padding: 0; accent-color: var(--accent); flex: 0 0 auto; }
-        button { background: var(--accent); color: #fff; border: 0; cursor: pointer; font-weight: 700; }
+        button { background: var(--accent); color: #fff; border: 0; cursor: pointer; font-weight: 700; transition: transform 0.12s ease, background-color 0.12s ease; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+        button:hover:not(:disabled) { transform: translateY(-1px); }
+        button:active { transform: translateY(0); }
         button.secondary { background: #e8eef7; color: var(--text); }
+        button.secondary:hover { background: #dbe4f0; }
+        button.soft { background: var(--soft); color: var(--accent-2); }          /* the button on each row: like Rescan Images */
+        button.soft:hover { background: #c7ddfc; }
+        button.ghost { background: #f3f4f6; color: var(--text); }
+        button.ghost:hover { background: #e5e7eb; }
         button.btn-delete { background: #dc2626; color: #fff; }
         button:disabled { opacity: 0.5; cursor: default; }
         .notice { display: none; padding: 10px 12px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; }
@@ -59,8 +73,9 @@
 
         /* section switcher: the same pills as Train Matches' queue tabs */
         .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
-        .tabs button { padding: 8px 16px; border-radius: 999px; border: 1px solid var(--border); background: #fff; font-size: 14px; font-weight: 700; color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; }
-        .tabs button[aria-selected=true] { background: var(--accent); border-color: var(--accent); color: #fff; }
+        .tabs button { padding: 8px 14px; min-height: 40px; border-radius: 999px; border: 1px solid var(--border); background: #fff; font-size: 13px; font-weight: 700; color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; }
+        .tabs button:not([aria-selected=true]):hover { background: #f8fafc; color: var(--text); }
+        .tabs button[aria-selected=true] { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
         .tabs .count { min-width: 22px; padding: 0 7px; border-radius: 999px; font-size: 12px; line-height: 20px; background: #e8eef7; color: var(--text); text-align: center; }
         .tabs button[aria-selected=true] .count { background: rgba(255, 255, 255, 0.25); color: #fff; }
         .tabs .count.hot { background: #dc2626; color: #fff; }
@@ -80,8 +95,10 @@
         .seg .tile + .tile { border-left: 1px solid var(--border); }
         .seg .tile span { font-size: 13px; color: inherit; }
         .seg .tile b { font-size: 13px; font-weight: 700; color: var(--muted); }
-        .seg .tile[aria-pressed=true] { background: var(--accent); color: #fff; }
-        .seg .tile[aria-pressed=true] b { color: #fff; }
+        .seg .tile span { font-size: 12px; }
+        .seg .tile[aria-pressed=true] { background: var(--soft); color: var(--accent-2); box-shadow: inset 0 -2px 0 var(--accent-2); }
+        .seg .tile[aria-pressed=true] b { color: var(--accent-2); }
+        .seg .tile { transform: none !important; }
         .seg .tile.urgent:not([aria-pressed=true]) b { color: #b91c1c; }
         /* one plain line per item; everything else sits behind "Details" */
         .headline { margin-top: 4px; font-size: 14px; color: var(--muted); }
@@ -109,7 +126,7 @@
         .row .stepper input { width: 3em; padding: 6px 2px; }
         .row .rowmore { padding: 0 12px 8px 12px; }
         .row + .rowmore { border-top: 0; }
-        button.icon { width: 40px; padding: 0; font-size: 18px; background: #e8eef7; color: var(--muted); }
+        button.icon { width: 40px; padding: 0; font-size: 18px; background: #f3f4f6; color: var(--muted); }
         .plainlink { background: none; border: 0; padding: 0; min-height: 0; padding: 6px 2px; color: var(--accent); text-decoration: underline; font: inherit; cursor: pointer; }
         details.help p { margin: 0; padding: 0 14px 12px; }
         .tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
@@ -128,11 +145,11 @@
         .bin .car { flex: 1 1 auto; min-width: 0; }
         .bin .car b { display: block; font-size: 15px; overflow-wrap: anywhere; }
         .bin .car span { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
-        .item { padding: 12px 14px; border-top: 1px solid var(--border); }
+        .item { padding: 10px 14px; border-top: 1px solid var(--border); }
         .item.done { opacity: 0.5; background: #f6f7f9; }
         .item.done .tag { opacity: 1; }
         .bin > .item:first-child { border-top: 0; }
-        .item .name { font-weight: 700; font-size: 15px; overflow-wrap: anywhere; }
+        .item .name { font-weight: 700; font-size: 14px; overflow-wrap: anywhere; }
         .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
         .chip { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #eef4ff; color: var(--accent-dark); }
         .chip.good { color: var(--success-text); background: var(--success-bg); }
@@ -142,10 +159,11 @@
         .pill { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #6b7280; background: #f3f4f6; flex: 0 0 auto; }
         .pill.bad { color: var(--error-text); background: var(--error-bg); }
         .pill.warn { color: var(--warn-text); background: var(--warn-bg); }
-        .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+        .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
         .actions .grow { flex: 1 1 auto; }
-        .stepper { display: inline-flex; align-items: stretch; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #fff; }
-        .stepper button { width: 44px; padding: 0; border: 0; border-radius: 0; font-size: 20px; background: #e8eef7; color: var(--text); }
+        .stepper { display: inline-flex; align-items: stretch; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: #fff; }
+        .stepper button { width: 40px; padding: 0; border: 0; border-radius: 0; font-size: 18px; font-weight: 400; background: #f8fafc; color: var(--muted); transform: none !important; }
+        .stepper button:hover { background: #eef2f7; color: var(--text); }
         .stepper input { width: 4.2em; border: 0; border-radius: 0; text-align: center; font-weight: 700; -moz-appearance: textfield; }
         .stepper input::-webkit-outer-spin-button, .stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
         .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
@@ -154,8 +172,8 @@
         .empty { text-align: center; color: var(--muted); padding: 26px 14px; border: 1px dashed var(--border); border-radius: 12px; font-size: 14px; }
         .empty strong { display: block; color: var(--text); font-size: 16px; margin-bottom: 4px; }
         .loading { color: var(--muted); padding: 24px 0; text-align: center; }
-        .heading { margin: 18px 0 8px; font-size: 16px; font-weight: 700; }
-        .heading small { color: var(--muted); font-size: 13px; font-weight: 600; margin-left: 6px; }
+        .heading { margin: 18px 2px 8px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+        .heading small { color: var(--muted); font-size: 12px; font-weight: 600; margin-left: 6px; text-transform: none; letter-spacing: 0; }
         details.note { border: 1px solid var(--border); border-radius: 12px; background: #f8fafd; margin-bottom: 14px; }
         details.note summary { min-height: 44px; display: flex; align-items: center; padding: 0 14px; font-weight: 700; font-size: 14px; cursor: pointer; }
         details.note p { margin: 0; padding: 0 14px 12px; color: var(--muted); font-size: 13px; line-height: 1.5; }
@@ -167,14 +185,14 @@
         #printSheet { display: none; }
         @media (max-width: 640px) {
             .page { padding: 12px 12px 32px; }
-            .topbar { position: sticky; top: 0; margin: -12px -12px 12px; border-radius: 0; border-left: 0; border-right: 0; }
+            .topbar { position: sticky; top: 0; margin: 0 -12px 12px; border-radius: 0; border-left: 0; border-right: 0; }
             .panel { padding: 14px; }
-            .role-indicator, .intro .muted { display: none; }
+            .role-indicator, .header p { display: none; }
             .topbar-left, .topbar-right { gap: 6px; }
             .topbar { gap: 6px; padding: 8px 10px; }
             .topbar .link-button, .topbar button { padding: 0 10px; font-size: 13px; }
-            .intro { padding: 10px 14px; }
-            .intro h1 { margin: 0; font-size: 19px; }
+            .header { margin-bottom: 12px; }
+            .header h1 { font-size: 24px; margin: 0; }
             .tabs button { flex: 1 1 calc(50% - 8px); justify-content: center; padding: 8px 6px; font-size: 13px; gap: 6px; }
             .tiles { grid-template-columns: 1fr 1fr; }
             .tile.lead { grid-column: 1 / -1; }
@@ -185,20 +203,20 @@
 </head>
 <body>
 <div class="page">
+    <div class="header no-print">
+        <h1>Stock management</h1>
+        <p>What to buy next, what you have ordered, and what is not selling.</p>
+    </div>
     <div class="topbar no-print">
         <div class="topbar-left">
             <a href="/" class="link-button" title="Return to the main stock viewer page">Home</a>
             <a href="/train" class="link-button" title="Go to the training mode stock matching page">Train Matches</a>
-            <button type="button" id="refreshBtn" class="secondary" title="Reload the latest numbers from the shop's stock updates" aria-label="Refresh">Refresh</button>
+            <button type="button" id="refreshBtn" class="soft" title="Reload the latest numbers from the shop's stock updates" aria-label="Refresh">Refresh</button>
         </div>
         <div class="topbar-right">
             <span class="role-indicator">Admin mode</span>
             <a href="/logout" class="link-button" title="Sign out of your account">Logout</a>
         </div>
-    </div>
-    <div class="panel intro no-print">
-        <h1>Stock management</h1>
-        <p class="muted" style="margin:0;">What to buy next, what you have ordered, and what is not selling.</p>
     </div>
     <div id="msg" class="notice no-print" role="status" aria-live="polite"></div>
     <div class="tabs no-print" role="tablist" id="tabs" aria-label="Stock Management sections">
@@ -299,7 +317,7 @@
     function note(title, text) { return el("details", { class: "note", title: "Tap to read how this page works" }, [el("summary", { text: title }), el("p", { text: text })]); }
     function emptyState(title, text) { return el("div", { class: "empty" }, [el("strong", { text: title }), text]); }
     function moreButton(data, onMore, label) {
-        return data.more ? el("button", { type: "button", text: label || "Show more", onclick: onMore, style: "width:100%;margin-top:6px", title: "Load the next 100" }) : null;
+        return data.more ? el("button", { type: "button", class: "secondary", text: label || "Show more", onclick: onMore, style: "width:100%;margin-top:6px", title: "Load the next 100" }) : null;
     }
     function searchBox(value, onSearch, placeholder, hint) {
         var input = el("input", { type: "text", value: value, placeholder: placeholder || "Search by name", maxlength: "80", "aria-label": "Search", enterkeyhint: "search", title: hint || "Type part of a name, then press Search" });
@@ -324,7 +342,7 @@
     }
     function itemActions(row, onAdded) {
         var qty = stepper(row.suggested_qty, "Quantity to order", "Suggested: what you usually buy of this design at a time if the purchase records show it; otherwise about a month of sales within the most you keep, less what is in stock now. Change it if you like.");
-        var primary = el("button", { type: "button", text: "Add to order list", title: "Put this item on your order list with this quantity" });
+        var primary = el("button", { type: "button", class: "soft", text: "Add to order list", title: "Put this item on your order list with this quantity" });
         primary.addEventListener("click", async function () {
             primary.disabled = true;
             var result = await send("/draft", { action: "add", item_name: row.item_name, qty: parseInt(qty.input.value, 10) });
@@ -875,7 +893,7 @@
             var extra = el("div", { class: "rowmore" });
             openBox.appendChild(el("div", { class: "row" }, [
                 el("div", { class: "name", text: order.item_name + " \u00d7 " + order.qty_ordered }), el("div", { class: "headline" }, line),
-                el("div", { class: "side" }, [el("button", { type: "button", text: "Received", title: "All " + order.qty_ordered + " arrived. If only part came, use \u22ef", onclick: function () {
+                el("div", { class: "side" }, [el("button", { type: "button", class: "soft", text: "Received", title: "All " + order.qty_ordered + " arrived. If only part came, use \u22ef", onclick: function () {
                     act({ action: "receive", id: order.id, qty_received: order.qty_ordered }, "Marked as received."); } }), moreToggle(extra, order.item_name, "More: only part came, expected date")])]));
             openBox.appendChild(extra);
             extra.append.apply(extra, [
@@ -904,7 +922,7 @@
                     if (window.confirm("Put the order for " + order.item_name + " back as not arrived?")) { put("reopen", "The order is open again."); } } })])]);
             recentBox.appendChild(el("div", { class: "row" }, [
                 el("div", { class: "name", text: order.item_name }), el("div", { class: "headline" }, line),
-                el("div", { class: "side" }, [missing > 0 ? el("button", { type: "button", text: "Wait for " + missing, title: "Opens an order again for the pieces still missing", onclick: function () { put("rest", "Still waiting for " + missing + "."); } }) : null,
+                el("div", { class: "side" }, [missing > 0 ? el("button", { type: "button", class: "soft", text: "Wait for " + missing, title: "Opens an order again for the pieces still missing", onclick: function () { put("rest", "Still waiting for " + missing + "."); } }) : null,
                     moreToggle(extra, order.item_name, "More: it did not really arrive")])]));
             recentBox.appendChild(extra);
         });
