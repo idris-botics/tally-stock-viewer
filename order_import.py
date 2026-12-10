@@ -1,7 +1,8 @@
 """Reads an Excel file of orders made outside the website, for the Ordered tab (Stock Management > Import from Excel).
 
 Pure functions: no database, no web request. The sheet needs a heading row with an item column and a quantity column;
-the order date, expected date and note columns are optional. The site's own two Excel downloads can be read back."""
+the order date, expected date and note columns are optional. The site's own two Excel downloads can be read back.
+A sheet without a heading row, written by hand, is read row by row instead (_read_plain)."""
 import io
 import re
 import zipfile
@@ -25,8 +26,11 @@ COLUMNS = {                          # what a heading may be called, best first
     "expected": ("expected", "expected date", "expected on", "expected arrival", "delivery date", "due date", "due"),
     "note": ("note", "notes", "remarks", "remark", "comment", "comments"),
 }
-_QTY_TEXT = re.compile(r"\s*(\d{1,6})\s*(?:pcs?|nos?|pieces?|sets?)?\.?\s*", re.IGNORECASE)
-_DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y", "%d.%m.%y", "%d-%b-%Y", "%d-%b-%y", "%d %b %Y", "%d %B %Y")
+_QTY_TEXT = re.compile(r"\s*(?:x|qty\s*[:.\-]?)?\s*(\d{1,6})\s*(?:x|pcs?|nos?|pieces?|sets?|pairs?|units?)?\.?\s*", re.IGNORECASE)
+_DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y", "%d.%m.%y", "%d-%b-%Y", "%d-%b-%y", "%d %b %Y", "%d %b %y",
+                 "%d %B %Y", "%d-%B-%Y", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M:%S")
+_DATE_LABEL = re.compile(r"^\s*(?:order(?:ed)?\s*)?(?:date|dated|dt|on)\b\s*[:.\-]?\s*", re.IGNORECASE)
+_DATE_WORDS = re.compile(r"\s*(?:order(?:ed)?\s*)?(?:date|dated|dt|on)?\s*[:.\-]?\s*", re.IGNORECASE)
 _NOT_ITEMS = re.compile(r"(?:grand )?total\b.*|\d+ items?", re.IGNORECASE)
 
 
@@ -161,50 +165,91 @@ def read_orders(data, today):
                     raise ImportProblem("The sheet has headings but no orders under them.")
                 return {"sheet": sheet.title, "columns": headings, "lines": lines, "skipped": skipped[:MAX_SKIPPED_SHOWN],
                         "skipped_count": len(skipped)}
-        plain = _read_plain(book.worksheets[0], today) if book.worksheets else None
-        if plain is not None:
-            return plain
-        raise ImportProblem("Could not find the headings. The sheet needs one column headed Item and one headed Quantity.")
+        for sheet in book.worksheets:
+            plain = _read_plain(sheet, today)
+            if plain is not None:
+                return plain
+        raise ImportProblem("No orders found in the sheet. Each row needs a design name and how many.")
     finally:
         book.close()
 
 
-def _read_plain(sheet, today):
-    """The shop's usual order sheet, without headings: the order date alone on a row, then one row per design with its
-    name and how many, and the total at the bottom with no name. A date row applies to the rows under it. None when any
-    row does not fit this shape, so a sheet that is something else is never half read."""
-    lines, skipped, ordered_on = [], [], None
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _text_date(value):
+    """A date written in a text cell, also after a word such as "Date:" or "Order date -"."""
+    if not isinstance(value, str):
+        return parse_date(value)
+    return parse_date(_DATE_LABEL.sub("", value, count=1)) or parse_date(value)
+
+
+def _plain_rows(sheet):
+    """(row number, non-empty cells) for every row with something in it."""
     for number, row in enumerate(_rows(sheet), start=1):
-        cells = [value for value in row if value not in (None, "") and not (isinstance(value, str) and not value.strip())]
-        if not cells:
-            continue
         if number > MAX_ROWS:
             raise ImportProblem(f"The sheet has more than {MAX_ROWS} rows. Split it into smaller files.")
-        if len(cells) > 2:
-            return None
-        first = cells[0]
-        if len(cells) == 1 and parse_date(first) is not None:
-            ordered_on = parse_date(first)
+        cells = [" ".join(value.split()) if isinstance(value, str) else value for value in row]
+        cells = [value for value in cells if value not in (None, "")]
+        if cells:
+            yield number, cells
+
+
+def _serial_column(rows):
+    """True when the rows start with a running number (1, 2, 3 ...) before the name: a serial number, not a quantity."""
+    leading = [cells[0] for _, cells in rows
+               if len(cells) >= 2 and _is_number(cells[0]) and isinstance(cells[1], str) and _text_date(cells[1]) is None]
+    if len(leading) < 2:
+        return False
+    return all(float(value).is_integer() and int(value) == position for position, value in enumerate(leading, start=1))
+
+
+def _read_plain(sheet, today):
+    """An order sheet without a heading row, written by hand. It reads what each row looks like rather than fixed columns:
+    a row with only a date (or "Date: ..."), sets the order date for the rows under it; a row with a name and a number is
+    one order line (the number may come before or after the name, and may be written "2 pcs"); a running serial number at
+    the start of the rows is left out; totals and rows with only numbers are ignored; any other words on an order line
+    become its note; a date on an order line is that line's order date; words alone above the first order line are a
+    title. None when no order line is found, so a sheet that is something else is not read."""
+    rows = list(_plain_rows(sheet))
+    serial = _serial_column(rows)
+    lines, skipped, ordered_on = [], [], None
+    for number, cells in rows:
+        if serial and len(cells) >= 2 and _is_number(cells[0]) and isinstance(cells[1], str):
+            cells = cells[1:]
+        dates = [_text_date(value) for value in cells]
+        rest = [value for value, day in zip(cells, dates) if day is None]
+        day_here = next((day for day in dates if day is not None), None)
+        if day_here is not None and all(isinstance(value, str) and _DATE_WORDS.fullmatch(value) for value in rest):
+            ordered_on = day_here                                      # a date row (perhaps with a "Date" label beside it)
             continue
-        if len(cells) == 1 and not isinstance(first, str) and _quantity(first) is not None:
-            continue                                                   # the total, with no name
-        if not isinstance(first, str) or parse_date(first) is not None:
-            return None
-        name = " ".join(first.split())
-        if _NOT_ITEMS.fullmatch(name):
-            continue
-        qty = _quantity(cells[1]) if len(cells) == 2 else None
-        if qty is None and len(cells) == 2 and isinstance(cells[1], str) and _QTY_TEXT.fullmatch(cells[1]) is None:
-            return None                                                # two words side by side: headings we do not know
+        texts = [value for value in rest if isinstance(value, str) and _QTY_TEXT.fullmatch(value) is None]
+        numbers = [value for value in rest if value not in texts]
+        if not texts:
+            continue                                                   # only numbers: a total or a serial number
+        name = texts[0]
+        if any(_NOT_ITEMS.fullmatch(text) for text in texts):
+            continue                                                   # a totals line
+        qty = _quantity(numbers[0]) if len(numbers) == 1 else None
+        if len(numbers) > 1:                                           # more than one number: the first after the name
+            after = rest[rest.index(name) + 1:]
+            qty = next((_quantity(value) for value in after if value in numbers), None) or _quantity(numbers[0])
+        if not numbers and not lines:
+            continue                                                   # words above the first order: a title or headings
         if len(name) > MAX_NAME or qty is None:
             skipped.append({"row": number, "why": "the name is too long" if len(name) > MAX_NAME else f"no usable quantity for {name[:60]}"})
             continue
-        warnings, day = [], ordered_on
+        warnings, day = [], day_here or ordered_on
         if day and day > today:
             warnings.append("the order date is in the future, so today is used")
             day = None
+        note = "; ".join(texts[1:])
+        if len(note) > MAX_NOTE:
+            note = note[:MAX_NOTE]
+            warnings.append("the note was shortened")
         lines.append({"row": number, "name": name, "qty": qty, "ordered_on": (day or today).isoformat(), "expected_date": None,
-                      "note": "", "warnings": warnings})
+                      "note": note, "warnings": warnings})
         if len(lines) > MAX_ORDERS:
             raise ImportProblem(f"The sheet has more than {MAX_ORDERS} order lines. Split it into smaller files.")
     if not lines:

@@ -69,13 +69,15 @@ How it stays safe:
 
 Smaller requests do not make Tally much quicker, because most of the time goes before it returns anything. Measured on a copy of the company on a laptop (October 2026, 1 December 2026, middle of three runs): a request that matched nothing took 1.7 s, one day 1.9 s, one week 2.1 s, the whole month (372 slips) 2.3 s. Asking day by day would take about 25 times as long in total for the same month. So the load is spread out in **time** instead. The shop PC may be slower than the laptop: the log shows how long each read took.
 
-## Tally's period (F2 on the Gateway)
+## Tally's period (Alt+F2)
 
-Tally only gives vouchers inside the period it is showing, whatever the company holds. That period goes back to the current financial year (1 April) every time Tally is restarted, so the feeder only ever sees the current year unless someone widens it.
+An older Tally only gives vouchers inside the period it is showing, whatever the company holds. That period goes back to the current financial year (1 April) every time Tally is restarted.
 
-In every cycle the feeder asks Tally, in one very small request, which period it is showing. It writes a line in `logseeder.log` when that changes ("Tally is showing the period 2026-04-01 to 2027-03-31"). When the period starts earlier than the history loaded so far (somebody pressed F2 on the Gateway and chose an earlier start), the earlier months are loaded too: newest first, one per cycle, sales and purchases, as far back as the period reaches (never more than 60 months). Nothing else has to be done.
+Each month the feeder asks for names that month's first and last day. The upgraded TallyPrime answers for those days even when its own period starts later: checked on 10 December 2026 on the laptop, with the period at 1 April 2026, every 2025 month came back exactly as when the period covered it. So the feeder loads the history back to the day the company's books begin (never more than 60 months), newest first, one month per cycle, sales and purchases. Nothing has to be changed in Tally.
 
-It is safe when Tally goes back to the current year: months already loaded stay on the website, and an empty answer for a month outside Tally's period is never sent. If Tally does not accept an earlier start (the educational version of Tally does not), the log keeps showing the current year and nothing else happens.
+In every cycle the feeder also asks Tally, in one very small request, which period it is showing, and writes a line in `logseeder.log` when that changes ("Tally is showing the period 2026-04-01 to 2027-03-31").
+
+It is safe on an older Tally that ignores the dates: a month before its period comes back empty, and an empty answer for a month outside Tally's period is never sent. The earlier months then arrive only after someone presses Alt+F2 and chooses an earlier start. Months already loaded always stay on the website.
 
 ## Check the whole feeder on your laptop before a release
 

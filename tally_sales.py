@@ -6,8 +6,12 @@ would count the same goods twice (checked against Tally's own Stock Summary).
 Every request reads the company that is SELECTED in Tally. No request ever names a company: asking TallyPrime for a company that
 is not loaded crashes it.
 
-Why whole calendar months: on the real Tally a Voucher collection ignores SVFROMDATE/SVTODATE and "$Date" comparisons in a filter do
-not work, but "$$MonthOfDate:$Date = M AND $$YearOfDate:$Date = Y" does. Only whole calendar months are ever requested.
+Why whole calendar months: "$Date" comparisons in a filter do not work, but "$$MonthOfDate:$Date = M AND $$YearOfDate:$Date = Y"
+does. Only whole calendar months are ever requested.
+Why the request also names the month's first and last day (SVFROMDATE/SVTODATE): a Voucher collection only sees the period Tally is
+showing (Alt+F2), unless the request gives its own dates. The upgraded TallyPrime (checked 10 Dec 2026, laptop period 1 Apr 2026)
+reads a 2025 month this way exactly as when the period covered it; an older Tally ignores the dates and answers for its period only,
+so nothing changes there. The month filter stays as well, so either way only that month comes back.
 Why the base type: the company renames its voucher types (SALES-HO and its children, Credit Note ...), so a voucher is a sale or a
 return because Tally says so ($$IsSales / $$IsCreditNote on the voucher type), never because of its name.
 
@@ -84,11 +88,24 @@ def company_hash(name):
 
 
 # ------------------------------------------------------------------------------------------------ requests
-def _envelope(collection_id, collection_xml, system_xml=""):
+def _envelope(collection_id, collection_xml, system_xml="", variables_xml=""):
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE>"
-        f"<ID>{collection_id}</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        f"<ID>{collection_id}</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{variables_xml}"
         f"</STATICVARIABLES><TDL><TDLMESSAGE>{collection_xml}{system_xml}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>")
+
+
+_MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def month_dates_xml(year, month):
+    """The month's first and last day as Tally date variables, written the way Tally reads them (1-Apr-2025)."""
+    import calendar
+    year, month = int(year), int(month)
+    last = calendar.monthrange(year, month)[1]
+    name = _MONTH_NAMES[month - 1]
+    return (f'<SVFROMDATE TYPE="Date">1-{name}-{year}</SVFROMDATE>'
+            f'<SVTODATE TYPE="Date">{last}-{name}-{year}</SVTODATE>')
 
 
 def build_company_request():
@@ -105,7 +122,8 @@ def month_formula(year, month, stream="sales"):
 
 
 def build_voucher_request(year, month, stream="sales"):
-    """The stream's vouchers dated in the calendar month year/month. No date variables are sent (Tally ignores them)."""
+    """The stream's vouchers dated in the calendar month year/month. The month's dates are sent too, so a Tally that honours them
+    answers even for a month outside the period it is showing."""
     spec = STREAMS[stream]
     collection = (
         f'<COLLECTION NAME="{VOUCHER_COLLECTION}" ISMODIFY="No"><TYPE>Voucher</TYPE>'
@@ -114,7 +132,7 @@ def build_voucher_request(year, month, stream="sales"):
         + "".join(f"<COMPUTE>{flag} : {test}:$VoucherTypeName</COMPUTE>" for flag, test in spec["computes"])
         + f"<FILTER>{spec['filter']}</FILTER></COLLECTION>")
     system = f'<SYSTEM TYPE="Formulae" NAME="{spec["filter"]}">{month_formula(year, month, stream)}</SYSTEM>'
-    return _envelope(VOUCHER_COLLECTION, collection, system)
+    return _envelope(VOUCHER_COLLECTION, collection, system, month_dates_xml(year, month))
 
 
 # ------------------------------------------------------------------------------------------------ parsing

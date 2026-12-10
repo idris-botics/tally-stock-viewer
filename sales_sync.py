@@ -320,6 +320,7 @@ class SalesSync:
         self._seen_days = None                          # (first, last) voucher day Tally has given since this start (log only)
         self._period = None                             # (first, last) day of the period Tally is showing, when it said so
         self._period_asked = None
+        self._books, self._books_asked = None, False       # when the selected company's books begin (asked once per run)
         self._last_logged = {}
         self._off_logged = False
         self.state = self._load_state()                 # the REAL state: only a real ("on") step ever changes or saves it
@@ -441,9 +442,11 @@ class SalesSync:
         return self._run(label, now, local.date())
 
     def _check_period(self, today):
-        """Asks Tally which period it is showing (the one set with F2 on the Gateway), in every cycle. Tally only
-        gives vouchers inside that period, so: a change is logged, and when it now reaches back further than the history loaded so far
-        (somebody widened it) the earlier months are loaded too. A failed or unreadable answer changes nothing."""
+        """Asks Tally which period it is showing (the one set with Alt+F2), in every cycle; a change is logged. An older Tally only
+        gives vouchers inside that period; the upgraded one also gives earlier months because each request names its own dates. So the
+        history reaches back to the earlier of the period's start and the day the company's books begin: when that is further back
+        than the history loaded so far, the earlier months are loaded too (on an older Tally they come back empty and are not sent).
+        A failed or unreadable answer changes nothing."""
         ask = getattr(self.reader, "period", None)
         if ask is None:
             return
@@ -461,22 +464,43 @@ class SalesSync:
             was = "" if self._period is None else " (it was %s to %s)" % self._period
             self.log.info("Sales sync: Tally is showing the period %s to %s%s", period[0], period[1], was)
             self._period = period
-        self._reopen_history(period[0], today)
+        reach = period[0]
+        books = self._books_from()
+        if books and books < reach:
+            reach = books          # each month's request names its own dates, so a Tally that honours them reaches the company's start
+        self._reopen_history(reach, today)
+
+    def _books_from(self):
+        """The day the selected company's books begin, asked once per run (None when Tally does not say)."""
+        if not self._books_asked:
+            self._books_asked = True
+            ask = getattr(self.reader, "company_dates", None)
+            try:
+                self._books = (ask() or {}).get("books_from") if ask else None
+            except Exception:
+                self._books_asked = False             # Tally did not answer: ask again next cycle
+        return self._books
 
     def _reopen_history(self, first_day, today):
-        """History that was loaded under a narrower period is loaded again for the months the period now reaches."""
-        if not self.settings.backfill_enabled or not self.state["backfill_done"]:
+        """History that was loaded under a narrower period is loaded again for the months the period now reaches. While the
+        history is still loading, its end is simply moved further back."""
+        if not self.settings.backfill_enabled:
             return
         wanted = (first_day.year, first_day.month)
         limit = today.year * 12 + today.month - 1 - MAX_HISTORY_MONTHS
         wanted = max(wanted, (limit // 12, limit % 12 + 1))
         if wanted >= parse_month(self.state["backfill_floor"]):
             return
+        if not self.state["backfill_done"]:
+            self.state["backfill_floor"] = month_key(*wanted)
+            self.log.info("Sales sync: the history will reach back to %s", month_key(*wanted))
+            self._save_state()
+            return
         empty = fingerprint([])
         loaded = sorted(key for key, entry in self.state["months"].items() if entry["fingerprint"] != empty)
         start = parse_month(loaded[0]) if loaded else (today.year, today.month)
         self.state.update(backfill_floor=month_key(*wanted), backfill_cursor=month_key(*previous_month(*start)), backfill_done=False)
-        self.log.info("Sales sync: Tally's period now reaches back to %s; loading the earlier months", month_key(*wanted))
+        self.log.info("Sales sync: the history now reaches back to %s; loading the earlier months", month_key(*wanted))
         self._save_state()
 
     def _paused(self, now):
@@ -574,6 +598,7 @@ class SalesSync:
         if self.state["company"] not in (None, chash):
             self.state = self._fresh_state()
             self.state["company"] = chash
+            self._books, self._books_asked = None, False
             self.log.info("Sales sync: Tally is showing a different company; history will be loaded again")
             self._save_state()
             return None

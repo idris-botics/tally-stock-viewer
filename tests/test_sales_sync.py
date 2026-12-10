@@ -409,7 +409,8 @@ class RequestText(unittest.TestCase):
     def test_the_month_request_is_exactly_the_one_proven_on_the_real_tally(self):
         expected = (
             '<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>Sales Sync Vouchers</ID></HEADER>'
-            '<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES><TDL><TDLMESSAGE>'
+            '<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>'
+            '<SVFROMDATE TYPE="Date">1-Oct-2026</SVFROMDATE><SVTODATE TYPE="Date">31-Oct-2026</SVTODATE></STATICVARIABLES><TDL><TDLMESSAGE>'
             '<COLLECTION NAME="Sales Sync Vouchers" ISMODIFY="No"><TYPE>Voucher</TYPE><FETCH>Date, GUID, VoucherNumber, VoucherTypeName, IsCancelled, '
             'IsOptional, AllInventoryEntries.StockItemName, AllInventoryEntries.BilledQty, AllInventoryEntries.ActualQty</FETCH>'
             '<COMPUTE>IsSalesFlag : $$IsSales:$VoucherTypeName</COMPUTE><COMPUTE>IsCreditNoteFlag : $$IsCreditNote:$VoucherTypeName</COMPUTE>'
@@ -423,9 +424,13 @@ class RequestText(unittest.TestCase):
         self.assertIn("$$MonthOfDate:$Date = 12 AND $$YearOfDate:$Date = 2025", tally_sales.build_voucher_request(2025, 12))
         self.assertNotIn("= 03", tally_sales.build_voucher_request(2026, 3))
 
-    def test_no_date_variables_no_unfiltered_variant_and_no_diag_names(self):
+    def test_the_months_own_dates_no_unfiltered_variant_and_no_diag_names(self):
         request = tally_sales.build_voucher_request(2026, 1)
-        for text in ("SVFROMDATE", "SVTODATE", "Sales Diag", "SalesDiagFilter"):
+        self.assertIn('<SVFROMDATE TYPE="Date">1-Jan-2026</SVFROMDATE><SVTODATE TYPE="Date">31-Jan-2026</SVTODATE>', request)
+        self.assertIn('<SVTODATE TYPE="Date">29-Feb-2028</SVTODATE>', tally_sales.build_voucher_request(2028, 2))
+        self.assertIn('<SVTODATE TYPE="Date">28-Feb-2026</SVTODATE>', tally_sales.build_voucher_request(2026, 2, "purchases"))
+        self.assertIn('<SVFROMDATE TYPE="Date">1-Dec-2025</SVFROMDATE>', tally_sales.build_voucher_request(2025, 12))
+        for text in ("Sales Diag", "SalesDiagFilter", "SVCURRENTCOMPANY"):
             self.assertNotIn(text, request)
         self.assertIn("<FILTER>", request)
         self.assertEqual(list(inspect.signature(tally_sales.build_voucher_request).parameters), ["year", "month", "stream"])      # no with_filter flag
@@ -448,14 +453,14 @@ class Reading(unittest.TestCase):
         self.addCleanup(self.tally.close)
         self.reader = tally_sales.TallyReader(tally_url=self.tally.url, retry_pause=0)
 
-    def test_one_calendar_month_only_and_no_date_variables_are_sent(self):
+    def test_one_calendar_month_only_with_its_own_dates(self):
         self.tally.vouchers = [voucher(date(2025, 12, 31), guid="RAW-GUID-1"), voucher(date(2026, 1, 1), guid="RAW-GUID-2"),
                                voucher(date(2026, 1, 31), guid="RAW-GUID-3"), voucher(date(2026, 2, 1), guid="RAW-GUID-4")]
         lines, stats = self.reader.fetch_month(2026, 1)
         self.assertEqual(sorted(l["day"] for l in lines), [date(2026, 1, 1), date(2026, 1, 31)])
         self.assertEqual((stats["sale_vouchers"], stats["dropped_out_of_range"], stats["skipped_no_date"]), (2, 0, 1))
         self.assertIn("$$MonthOfDate:$Date = 1 AND $$YearOfDate:$Date = 2026", self.tally.requests[0])
-        self.assertNotIn("SVFROMDATE", self.tally.requests[0])
+        self.assertIn('<SVFROMDATE TYPE="Date">1-Jan-2026</SVFROMDATE>', self.tally.requests[0])
 
     def test_stats_carry_the_size_and_the_seconds(self):
         self.tally.vouchers = [voucher(date(2026, 1, 10), guid="RAW-GUID-1")]
@@ -705,7 +710,7 @@ class GatewayPeriod(TempState):
             self.assertIn(expected, months)
         self.assertTrue(sync.state["backfill_done"])
         self.assertEqual(sync.state["backfill_floor"], "2025-06")
-        self.assertEqual(sum("period now reaches back to 2025-06" in m for m in log.records), 1)
+        self.assertEqual(sum("history now reaches back to 2025-06" in m for m in log.records), 1)
         after = len(pusher.calls)
         reader.calls.clear()
         self.run_cycles(sync, 60)                                                            # nothing is loaded again and again
@@ -744,8 +749,82 @@ class GatewayPeriod(TempState):
         reader.shown = (date(2025, 6, 1), date(2027, 3, 31))                                 # somebody sets F2 on the Gateway
         with LogCapture() as log:
             sync.step()                                                                      # the very next cycle
-        self.assertTrue(any("period now reaches back to 2025-06" in m for m in log.records))
+        self.assertTrue(any("history now reaches back to 2025-06" in m for m in log.records))
         self.assertFalse(sync.state["backfill_done"])                                        # and the earlier months are on their way
+
+
+class DatedReader(PeriodReader):
+    """The upgraded Tally: each request names its month's dates and Tally answers for them whatever its period. It also says
+    when the company's books begin."""
+
+    def __init__(self, clock, period, books, honours_dates=True, **kwargs):
+        super().__init__(clock, period, **kwargs)
+        self.books, self.honours, self.dates_asked = books, honours_dates, 0
+
+    def company_dates(self):
+        self.dates_asked += 1
+        return {"name": "Stub Company", "books_from": self.books, "last_entry": TODAY}
+
+    def fetch_month(self, year, month):
+        if self.honours:
+            return StubReader.fetch_month(self, year, month)
+        return super().fetch_month(year, month)
+
+
+class BooksStart(TempState):
+    """History reaches back to where the company's books begin, not only to the start of Tally's period."""
+
+    def sync(self, books, honours_dates=True):
+        reader, pusher = DatedReader(self.clock, (date(2026, 2, 1), date(2027, 3, 31)), books, honours_dates), Pusher()
+        sync = make_sync(self.state_path, reader, pusher, self.clock, incremental_minutes=100000)
+        sync.state["last_nightly_day"] = TODAY.isoformat()
+        return sync, reader, pusher
+
+    def test_a_tally_that_honours_the_dates_gives_the_months_before_its_period(self):
+        sync, reader, pusher = self.sync(date(2025, 1, 1))
+        with LogCapture() as log:
+            self.run_cycles(sync, 80)
+        months = sorted(set(pusher.months()))
+        self.assertEqual(months[0], "2025-01")
+        for expected in ("2025-06", "2025-12", "2026-01"):
+            self.assertIn(expected, months)
+        self.assertTrue(sync.state["backfill_done"])
+        self.assertEqual(sync.state["backfill_floor"], "2025-01")
+        self.assertEqual(sum("history will reach back to 2025-01" in m for m in log.records), 1)       # while it was still loading
+        self.assertLessEqual(reader.dates_asked, 3)                                          # once per run (and in the end-of-load log line), not every cycle
+        reader.calls.clear()
+        self.run_cycles(sync, 60)
+        self.assertEqual([c for c in reader.calls if c[0] * 12 + c[1] < 2026 * 12 + 3 - 1], [])     # nothing loaded again and again
+
+    def test_a_history_loaded_before_this_change_is_extended_once(self):
+        sync, reader, pusher = self.sync(date(2025, 1, 1))
+        reader.books = None                                                                  # the old feeder did not ask
+        self.run_cycles(sync, 40)
+        self.assertEqual((sync.state["backfill_done"], sync.state["backfill_floor"]), (True, "2025-12"))
+        sync, reader, pusher = self.sync(date(2025, 1, 1))                                   # the new feeder starts on the same state file
+        with LogCapture() as log:
+            self.run_cycles(sync, 80)
+        self.assertEqual(sum("history now reaches back to 2025-01" in m for m in log.records), 1)
+        self.assertEqual(sorted(set(pusher.months()))[0], "2025-01")
+        self.assertTrue(sync.state["backfill_done"])
+
+    def test_an_older_tally_that_ignores_them_sends_nothing_empty_and_settles(self):
+        sync, reader, pusher = self.sync(date(2025, 1, 1), honours_dates=False)
+        self.run_cycles(sync, 80)
+        self.assertEqual(sorted(set(pusher.months())), ["2026-02", "2026-03"])            # the months before its period: not sent
+        self.assertTrue(sync.state["backfill_done"])
+        reader.calls.clear()
+        self.run_cycles(sync, 60)
+        self.assertEqual([c for c in reader.calls if c[0] * 12 + c[1] < 2026 * 12 + 3 - 1], [])
+
+    def test_books_that_begin_inside_the_period_change_nothing_and_a_failed_question_is_asked_again(self):
+        sync, reader, pusher = self.sync(date(2026, 3, 1))
+        self.run_cycles(sync, 30)
+        self.assertEqual(sync.state["backfill_floor"], "2025-12")                           # the usual stretch back, as before
+        sync2, reader2, _ = self.sync(None)
+        reader2.company_dates = lambda: (_ for _ in ()).throw(tally_sales.TallyReadError("no"))
+        self.run_cycles(sync2, 5)
+        self.assertFalse(sync2._books_asked)
 
 
 class PeriodQuestion(unittest.TestCase):
@@ -1988,7 +2067,8 @@ class EndToEnd(TempState):
         self.assertEqual([r[0].strftime("%Y-%m") for r in self.pushed], ["2026-03", "2026-02", "2026-01", "2025-12"])
         self.assertEqual(self.site_net(), self.expected(self.tally.vouchers))
         for request in self.tally.requests:
-            self.assertNotIn("SVFROMDATE", request)
+            if "<ID>Sales Sync Vouchers</ID>" in request:
+                self.assertIn("<SVFROMDATE", request)                                     # every month names its own dates
 
     def test_an_unchanged_month_is_not_pushed_again_and_changes_and_deletions_heal(self):
         self.tally.vouchers = self.fake_history(100)

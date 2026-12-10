@@ -90,12 +90,34 @@ class ReadingTheFile(unittest.TestCase):
         self.assertEqual([(l["name"], l["qty"], l["ordered_on"]) for l in later["lines"]],       # each date covers the rows under it
                          [("A", 1, "2026-03-01"), ("B", 2, "2026-03-09"), ("A", 1, "2026-03-09")])
         self.assertEqual(self.read([[datetime(2027, 1, 1)], ["A", 1]])["lines"][0]["ordered_on"], TODAY.isoformat())
-        self.refused(workbook([["A", 1, "x"]]), "headed Item")          # three columns: not the plain shape
-        self.refused(workbook([["A", "B"], ["C", 1]]), "headed Item")
+        self.assertEqual(self.read([["A", 1, "x"]])["lines"][0]["note"], "x")             # other words on the row: its note
+        self.assertEqual([l["name"] for l in self.read([["A", "B"], ["C", 1]])["lines"]], ["C"])     # words above the first order: a title
+
+    def test_hand_made_sheets_written_differently_are_read(self):
+        def lines(rows, **options):
+            return [(l["name"], l["qty"], l["ordered_on"], l["note"]) for l in self.read(rows, **options)["lines"]]
+        march = "2026-03-05"
+        # a title, "Date:" before the date, a serial number column, "3 pcs", a totals row
+        self.assertEqual(lines([["SUPER SEATINGS ORDER"], ["Date: 05-03-26"], [1, "MAT BLACK", 2], [2, "SEAT COVER (2553)", "3 pcs"],
+                                [3, "DUSTER", 10], ["TOTAL", 15]]),
+                         [("MAT BLACK", 2, march, ""), ("SEAT COVER (2553)", 3, march, ""), ("DUSTER", 10, march, "")])
+        # how many written before the name, a total with no name
+        self.assertEqual(lines([[datetime(2026, 3, 5)], [2, "MAT BLACK"], [5, "DUSTER"], [7]]), [("MAT BLACK", 2, march, ""), ("DUSTER", 5, march, "")])
+        # a "Date" label beside the date cell, "2 nos", "x4"
+        self.assertEqual(lines([["DATE", datetime(2026, 3, 5)], ["MAT BLACK", "2 nos"], ["DUSTER", "x4"]]), [("MAT BLACK", 2, march, ""), ("DUSTER", 4, march, "")])
+        # a date on the order row itself, and a note
+        self.assertEqual(lines([["MAT BLACK", 2, "urgent"], ["DUSTER", 4, datetime(2026, 3, 1)]]),
+                         [("MAT BLACK", 2, TODAY.isoformat(), "urgent"), ("DUSTER", 4, "2026-03-01", "")])
+        # a design without a number is shown as skipped, not guessed
+        found = self.read([["MAT BLACK", 2], ["GLASS FILM"]])
+        self.assertEqual((len(found["lines"]), found["skipped"][0]["why"]), (1, "no usable quantity for GLASS FILM"))
+        # the orders on a later sheet
+        self.assertEqual(lines([["just notes"]], more=[("orders", [["MAT BLACK", 2]])]), [("MAT BLACK", 2, TODAY.isoformat(), "")])
+        self.refused(workbook([["hello"], ["world"]]), "No orders found", "how many")
 
     def test_unusable_files_say_what_to_do(self):
         import order_import
-        self.refused(workbook([["Name of thing", "How many"], ["A", 1]]), "headed Item", "Quantity")
+        self.assertEqual(self.read([["Name of thing", "How many"], ["A", 1]])["lines"][0]["name"], "A")     # unknown headings: a title
         self.refused(workbook([["Item", "Quantity"]]), "no orders")
         self.refused(b"Item,Quantity\nA,1\n", ".xlsx")
         self.refused(b"x" * (order_import.MAX_FILE_BYTES + 1), "too big")
