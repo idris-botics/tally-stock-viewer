@@ -85,3 +85,8 @@ brag-output/
 
 # Feeder "refresh now" request (see refresh_feeder_now.bat)
 refresh_now.flag
+
+# Shop PC only: the installed remote update agent, its key, state, log and backups (docs/REMOTE_UPDATE.md)
+remote_update/
+SHOP_UPDATE_BACKUP_*/
+SHOP_UPDATE_log.txt

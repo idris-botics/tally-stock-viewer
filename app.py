@@ -44,6 +44,7 @@ import activity_tiers
 import cloud_backup
 import database as db
 import image_scanner
+import shop_status
 from api.search import search_bp, set_search_dependencies
 from config import Config
 from tally.sync import fetch_from_tally_with_retry
@@ -256,6 +257,7 @@ PUBLIC_ENDPOINTS = {
     "intake_sync_data",
     # The same shop-side push, for sales lines: its own INTAKE_SYNC_TOKEN check inside the view (see intake_sales()).
     "intake_sales",
+    "intake_purchases",       # likewise: the bought lines
     # Called by scripts/push_new_images.py from another machine after it
     # SCPs new images onto Render's disk -- has its own independent
     # RESCAN_TRIGGER_TOKEN check inside the view itself (see
@@ -656,7 +658,7 @@ _ACTIVITY_COUNTED_GET_ENDPOINTS = {
 # Never counted for any method (public/machine endpoints and pollers).
 _ACTIVITY_EXCLUDED_ENDPOINTS = {
     "static", "health", "robots_txt", "logout",
-    "intake_sync_data", "intake_sales", "trigger_rescan", "system_authorize_device",
+    "intake_sync_data", "intake_sales", "intake_purchases", "trigger_rescan", "system_authorize_device",
 }
 
 _activity_lock = threading.Lock()
@@ -2797,10 +2799,14 @@ def _push_data_to_cloud():
             "main_hierarchy": main_hierarchy_rows,
             "item_stock": item_stock_rows,
         }
+        headers = {"X-Intake-Token": cloud_token}
+        report = shop_status.header_value(BASE_DIR) if os.environ.get("FEEDER_MODE") == "1" else ""
+        if report:
+            headers[shop_status.HEADER] = report
         response = requests.post(
             cloud_url,
             json=payload,
-            headers={"X-Intake-Token": cloud_token},
+            headers=headers,
             timeout=30,
         )
         if response.status_code == 200:
@@ -6033,6 +6039,29 @@ def _persist_feeder_last_seen(moment):
 
 FEEDER_LAST_SEEN_AT = _load_feeder_last_seen()
 
+# The shop PC's own report (version, remote update result, latest warning) -- see shop_status.py.
+SHOP_STATUS_FILE = os.path.join(BASE_DIR, "data", "shop_status.json")
+
+
+def _remember_shop_status(header_text):
+    """After an accepted push. Never raises and never changes the answer to the feeder."""
+    try:
+        report = shop_status.parse_header(header_text)
+        if report:
+            _atomic_json_write(SHOP_STATUS_FILE, {"received_epoch": time.time(), "report": report})
+    except Exception:
+        logger.warning("Could not store the shop PC status report")
+
+
+def _shop_status_lines():
+    try:
+        with open(SHOP_STATUS_FILE, "r", encoding="utf-8") as handle:
+            stored = json.load(handle)
+        report = shop_status.clean(stored["report"])
+        return shop_status.lines_for_page(report, float(stored["received_epoch"])) if report else []
+    except Exception:
+        return []
+
 
 def _validate_intake_payload(payload):
     """Checks a pushed payload and returns (clean, error). `clean` holds the three lists with every quantity a
@@ -6359,6 +6388,7 @@ STOCK_MGMT_MAX_LINES = 2000
 STOCK_MGMT_TABS = ("needs", "order", "ordered", "slow")
 STOCK_MGMT_SETTING_LIMITS = {          # key -> (lowest, highest, default)
     "keep_max": (1, 10, 3),                # the most pieces the shop keeps of one design
+    "first_min_sold": (2, 50, 3),          # units sold in the last 90 days for a design to be on "Order first"
     "min_sold": (1, 50, 1),                # units a sold-out design must have sold in the window to be listed
     "window_days": (30, 365, 90),          # only 30, 90 or 365 (STOCK_MGMT_WINDOW_CHOICES)
     "last_piece_min_sold": (1, 50, 2),     # units a last piece must have sold in the last 180 days
@@ -6528,6 +6558,30 @@ def _stock_open_orders(conn):
     return found
 
 
+# What kind of product a design is, from its name and its group in Tally (the "car" above it). Tally's own stock categories are
+# mostly the seat-cover range (Pearl, Ruby, Napa ...) and are filed inconsistently (many body covers sit under Accessories), so the
+# name and group are used instead. Checked on 10 Dec 2026 against the laptop Tally's 13,988 categorised items: agrees about 93% of
+# the time, and most of the rest are items Tally files oddly (car flooring under a seat-cover range, body covers under Accessories).
+STOCK_KINDS = (
+    ("Curtains", re.compile(r"CURTAIN")),
+    ("Body covers", re.compile(r"BODY ?COVER|B/COVER")),
+    ("Steering covers", re.compile(r"STEERING|STG COVER|\bSTC\b|LEATHER WRAP")),
+    ("Mats", re.compile(r"\bMATS?\b|MATTING|GRASS|7 ?'? ?D\b|\b[57] ?X\b|FLOOR|FOOT ?MAT|TRAY")),
+    ("Accessories", re.compile(r"TOWEL|PERFUME|FRESH|\bLED\b|SPEAKER|ORGANI[SZ]ER|NECK ?REST|CUSHION|PILLOW|CAR DUSTER|MUD ?FLAP|CABLE|"
+                               r"BRUSH|MICRO ?FIB|POLISH|WAX|COMPOUND|DAMPENING|ROLLER|WIPE|SEAT ?BELT|JOPASU|ACCESSOR")),
+)
+STOCK_KIND_DEFAULT = "Seat covers"
+STOCK_KIND_ORDER = (STOCK_KIND_DEFAULT,) + tuple(name for name, _ in STOCK_KINDS)
+
+
+def _stock_kind(name, car):
+    text = f"{name or ''} | {car or ''}".upper()
+    for kind, pattern in STOCK_KINDS:
+        if pattern.search(text):
+            return kind
+    return STOCK_KIND_DEFAULT
+
+
 def _stock_car_of(item_key, catalogue):
     """The car an item is listed under on the Needs restocking tab: the first car in the hierarchy that has it."""
     entry = catalogue["items"].get(item_key)
@@ -6559,8 +6613,172 @@ def _stock_car_interest(conn, include_admin):
     return counts
 
 
-STOCK_NEEDS_SECTIONS = ("sold", "last", "thin")
+STOCK_NEEDS_SECTIONS = ("first", "sold", "last", "thin")
+STOCK_SLOW_SORTS = ("waiting", "pieces")
 _SALES_NET = "CASE WHEN kind = 'sale' THEN qty ELSE -qty END"
+
+# "How often did designs like this sell again?" -- learned from the shop's own sales (_stock_sell_again).
+STOCK_AGAIN_PAST_DAYS = 90            # designs are grouped by what they sold in this many days before a past date
+STOCK_AGAIN_DAYS = 30                 # ... and checked for a sale in this many days from that date
+STOCK_AGAIN_STEP_DAYS = 7             # one past date a week
+STOCK_AGAIN_MIN_DATES = 4             # fewer past dates than this: say nothing yet
+STOCK_AGAIN_MAX_DATES = 53
+STOCK_AGAIN_MIN_SEEN = 100            # a group needs this many cases before its share is shown
+STOCK_AGAIN_MAX_GAPS = 0.03           # more past dates than this share rebuilding to negative stock: the purchases are not to be trusted
+STOCK_AGAIN_GROUPS = ((1, "1"), (2, "2"), (3, "3 or 4"), (5, "5 to 9"), (10, "10 or more"))     # (lowest units, label)
+
+
+def _stock_again_group(units):
+    """The index in STOCK_AGAIN_GROUPS for a design that sold `units` (1 or more)."""
+    return sum(1 for lowest, _label in STOCK_AGAIN_GROUPS if units >= lowest) - 1
+
+
+def _stock_never_falling(shares):
+    """[(share, weight)] -> shares that never go down as sales go up: neighbours in the wrong order are averaged together
+    (pool adjacent violators), so a small group's noise cannot say that selling more makes a design less likely to sell."""
+    blocks = []                                                    # [share, weight, how many groups]
+    for share, weight in shares:
+        blocks.append([share, weight, 1])
+        while len(blocks) > 1 and blocks[-2][0] > blocks[-1][0]:
+            high, low = blocks.pop(-2), blocks.pop()
+            total = high[1] + low[1]
+            blocks.append([(high[0] * high[1] + low[0] * low[1]) / total, total, high[2] + low[2]])
+    return [block[0] for block in blocks for _ in range(block[2])]
+
+
+_stock_again_cache = {"signature": None, "value": None}      # these figures change only when the sales do
+
+
+def _stock_sell_again(conn, covered_from):
+    """_stock_sell_again_compute(), kept until the stored sales or how far back they reach change. The signature is cheap on
+    purpose (every calculation asks for it): the number of rows, the newest row, the first and last day, and the time of
+    the last push the site accepted, which changes even when a push replaces rows by the same number of rows."""
+    signature = tuple(conn.execute("SELECT (SELECT COUNT(*) FROM sales_lines), (SELECT MAX(rowid) FROM sales_lines), "
+                                   "(SELECT MIN(day) FROM sales_lines), (SELECT MAX(day) FROM sales_lines)").fetchone())
+    signature += tuple(conn.execute("SELECT (SELECT COUNT(*) FROM purchase_lines), (SELECT MAX(rowid) FROM purchase_lines)").fetchone())
+    signature += (_capture_meta_get(conn, "sales_last_accepted"), _capture_meta_get(conn, "purchases_last_accepted"), covered_from)
+    with _STOCK_MGMT_LOCK:
+        if _stock_again_cache["signature"] == signature:
+            return _stock_again_cache["value"]
+    value = _stock_sell_again_compute(conn, covered_from)
+    with _STOCK_MGMT_LOCK:
+        _stock_again_cache.update(signature=signature, value=value)
+    return value
+
+
+def _stock_purchases_complete(conn, since, last_sale_day):
+    """True when the purchases reach back to (about) `since` and are as recent as the sales, so past stock can be rebuilt."""
+    first, last = conn.execute("SELECT MIN(day), MAX(day) FROM purchase_lines").fetchone()
+    return bool(first) and _ordinal(first) <= _ordinal(since) + 45 and _ordinal(last) >= _ordinal(last_sale_day) - 21
+
+
+def _stock_out_days(conn, keys):
+    """{item_key: day} the day each design in `keys` (all out of stock now) last ran out, rebuilt from the sales and the
+    purchases (walking back from an empty shelf today). Only while the purchases are complete (see above); a design whose
+    records never show it in stock is left out."""
+    first_day, last_day = conn.execute("SELECT MIN(day), MAX(day) FROM sales_lines").fetchone()
+    if not keys or not first_day or not _stock_purchases_complete(conn, first_day, last_day):
+        return {}
+    found = {}
+    keys = list(keys)
+    for start in range(0, len(keys), 400):
+        chunk = keys[start:start + 400]
+        marks = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT item_key, day, SUM(net) FROM (SELECT item_key, day, -({_SALES_NET}) AS net FROM sales_lines WHERE item_key IN ({marks}) "
+            "UNION ALL SELECT item_key, day, CASE WHEN kind = 'purchase' THEN qty ELSE -qty END FROM purchase_lines "
+            f"WHERE item_key IN ({marks})) GROUP BY item_key, day ORDER BY item_key, day DESC", chunk + chunk)
+        level, current = 0, None
+        for key, day, net in rows:
+            if key != current:
+                level, current = 0, key                  # an empty shelf today
+            if key in found:
+                continue
+            before = level - net                          # the shelf at the start of that day
+            if before > 0 and level <= 0:
+                found[key] = day
+            level = before
+    return found
+
+
+def _stock_bought_since(conn, since, last_sale_day):
+    """{item_key: (days, running net bought)} from `since`, when the purchases are complete enough to rebuild past stock:
+    they reach back to (about) `since` and are as recent as the sales. Else None."""
+    if not _stock_purchases_complete(conn, since, last_sale_day):
+        return None
+    found = {}
+    for key, day, net in conn.execute("SELECT item_key, day, SUM(CASE WHEN kind = 'purchase' THEN qty ELSE -qty END) FROM purchase_lines "
+                                      "WHERE day >= ? GROUP BY item_key, day ORDER BY item_key, day", (since,)):
+        days, running = found.setdefault(key, ([], [0]))
+        days.append(_ordinal(day))
+        running.append(running[-1] + net)
+    return found
+
+
+def _stock_sell_again_compute(conn, covered_from):
+    """Of the designs that had sold N units in the 90 days before a past date, what share sold again in the 30 days from
+    it. Looked at once a week, and only where both stretches lie inside the sales history. None while that history is too
+    short.
+
+    With complete purchases the stock on a past date can be rebuilt (today's stock, less what was bought since, plus what
+    was sold since), and only dates on which the design WAS in stock are counted: "if you have it, how often does it
+    sell". Without them a design that had nothing to sell counts as "not sold again", which makes the shares too low
+    ("in_stock_only" says which of the two was done). Checked on the shop's April to November 2026: 0.4% of designs
+    rebuilt to a negative stock. On April 2025 to November 2026 (71 weekly dates, in stock only) the shares were 32/45/55/74/87%
+    and the same within 3 points on the 2025 dates and on the 2026 dates: they hold from year to year."""
+    from bisect import bisect_left
+    from itertools import groupby
+
+    last_day = conn.execute("SELECT MAX(day) FROM sales_lines").fetchone()[0]
+    if not covered_from or not last_day:
+        return None
+    # months the shop sent empty (before its company's first entry) are "covered" but are not evidence of anything
+    covered_from = max(covered_from, conn.execute("SELECT MIN(day) FROM sales_lines").fetchone()[0])
+    earliest = _ordinal(covered_from) + STOCK_AGAIN_PAST_DAYS
+    newest = _ordinal(last_day) - STOCK_AGAIN_DAYS + 1
+    cutoffs = list(range(newest, earliest - 1, -STOCK_AGAIN_STEP_DAYS))[:STOCK_AGAIN_MAX_DATES]
+    if len(cutoffs) < STOCK_AGAIN_MIN_DATES:
+        return None
+    since = datetime.fromordinal(cutoffs[-1] - STOCK_AGAIN_PAST_DAYS).date().isoformat()
+    # two tallies: every case, and only the cases where the design was in stock on that date
+    seen, again = [0] * len(STOCK_AGAIN_GROUPS), [0] * len(STOCK_AGAIN_GROUPS)
+    held, held_again = [0] * len(STOCK_AGAIN_GROUPS), [0] * len(STOCK_AGAIN_GROUPS)
+    cases = gaps = 0
+    bought = _stock_bought_since(conn, since, last_day)
+    stock_now = {key: qty for key, qty in conn.execute("SELECT item_key, qty FROM stock_state")} if bought is not None else {}
+    rows = conn.execute(f"SELECT item_key, day, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? GROUP BY item_key, day ORDER BY item_key, day", (since,))
+    for item, lines in groupby(rows, key=lambda row: row[0]):      # one design at a time: only its own days are held
+        days, running = [], [0]
+        for _item, day_text, net in lines:
+            days.append(_ordinal(day_text))
+            running.append(running[-1] + net)
+        for cutoff in cutoffs:
+            start, middle = bisect_left(days, cutoff - STOCK_AGAIN_PAST_DAYS), bisect_left(days, cutoff)
+            units = running[middle] - running[start]
+            if units <= 0:
+                continue
+            group = _stock_again_group(units)
+            sold_again = running[bisect_left(days, cutoff + STOCK_AGAIN_DAYS)] - running[middle] > 0
+            seen[group] += 1
+            again[group] += sold_again
+            if bought is not None:
+                bought_days, bought_running = bought.get(item, ([], [0]))
+                level = stock_now.get(item, 0) - (bought_running[-1] - bought_running[bisect_left(bought_days, cutoff)]) + (running[-1] - running[middle])
+                cases += 1
+                gaps += level < 0
+                if level > 0:
+                    held[group] += 1
+                    held_again[group] += sold_again
+    in_stock_only = bought is not None and cases > 0 and gaps <= STOCK_AGAIN_MAX_GAPS * cases and any(n >= STOCK_AGAIN_MIN_SEEN for n in held)
+    if in_stock_only:
+        seen, again = held, held_again
+    enough = [i for i in range(len(seen)) if seen[i] >= STOCK_AGAIN_MIN_SEEN]
+    if not enough:
+        return None
+    shares = dict(zip(enough, _stock_never_falling([(again[i] / seen[i], seen[i]) for i in enough])))
+    return {"dates": len(cutoffs), "days": STOCK_AGAIN_DAYS, "past_days": STOCK_AGAIN_PAST_DAYS, "in_stock_only": in_stock_only,
+            "groups": [{"label": label, "percent": int(shares[i] * 100 + 0.5) if i in shares else None, "seen": seen[i]}
+                       for i, (_lowest, label) in enumerate(STOCK_AGAIN_GROUPS)]}
 
 
 def _ordinal(day_text):
@@ -6570,8 +6788,54 @@ def _ordinal(day_text):
         return 0
 
 
+STOCK_USUAL_BUY_MAX = 24             # a design's own habit is followed, but never beyond this many
+
+
+def _stock_last_bought(conn):
+    """{item_key: (last day bought, how many came that day, usual quantity, on how many days it was bought)} from the purchase lines;
+    the usual quantity is the median of its last three purchases. Empty until the shop sends them."""
+    found, history = {}, {}
+    for key, day, qty in conn.execute("SELECT item_key, day, SUM(CASE WHEN kind = 'purchase' THEN qty ELSE -qty END) FROM purchase_lines "
+                                      "GROUP BY item_key, day ORDER BY item_key, day"):
+        if qty > 0:
+            history.setdefault(key, []).append((day, qty))
+    for key, days in history.items():
+        recent = sorted(qty for _day, qty in days[-3:])
+        middle = recent[len(recent) // 2] if len(recent) % 2 else (recent[len(recent) // 2 - 1] + recent[len(recent) // 2] + 1) // 2
+        found[key] = (days[-1][0], days[-1][1], min(STOCK_USUAL_BUY_MAX, middle), len(days))
+    return found
+
+
+STOCK_RECENCY_HALF_LIFE_DAYS = 30
+STOCK_FIRST_BUY_BOOST = 0.4           # "Order first" ranking: extra weight for each earlier purchase of the design ...
+STOCK_FIRST_BUY_BOOST_MAX = 8         # ... counting at most this many purchases
+
+
+def _stock_recency_weight(conn, keys, today):
+    """{item_key: units sold in the last 90 days, each counted half as much for every 30 days since it was sold}. A design that sold
+    last week says more about what will sell next than one that sold the same number two months ago. On the shop's own purchases
+    (cut-off weeks from July to November 2026) this ordered the designs the shop went on to buy again better than plain units."""
+    found = {}
+    keys = list(keys)
+    first = (today - timedelta(days=89)).isoformat()
+    for start in range(0, len(keys), 400):
+        chunk = keys[start:start + 400]
+        for key, day, net in conn.execute(
+                f"SELECT item_key, day, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? AND item_key IN ({','.join('?' for _ in chunk)}) "
+                "GROUP BY item_key, day", [first] + chunk):
+            if net > 0:
+                age = max(0, today.toordinal() - _ordinal(day))
+                found[key] = found.get(key, 0.0) + net * 0.5 ** (age / STOCK_RECENCY_HALF_LIFE_DAYS)
+    return found
+
+
+def _stock_first_tier(units):
+    """The group the page puts a design in (10 or more / 5 to 9 / 3 or 4 / fewer), as a number: higher is the bigger seller."""
+    return 3 if units >= 10 else 2 if units >= 5 else 1 if units >= 3 else 0
+
+
 def _stock_needs_compute(conn, settings):
-    """Everything the three Needs-restocking lists are made of, from the sales lines the shop pushes, the stock now, the
+    """Everything the Needs-restocking lists are made of, from the sales lines the shop pushes, the stock now, the
     stock changes the site has seen and the car interest in the Usage Charts activity log. Net sold = units sold minus
     units returned, never below 0. Computed once per (data, settings) and cached by the caller."""
     state = _stock_state_map(conn)
@@ -6582,12 +6846,14 @@ def _stock_needs_compute(conn, settings):
     window = settings["window_days"]
     d_window, d90, d180, d365 = (_ist_day_minus(n - 1) for n in (window, 90, 180, 365))
     sales = {}
-    for key, net_w, net_90, net_180, net_365, last in conn.execute(
+    for key, net_w, net_90, net_180, net_365, last, first_90 in conn.execute(
             f"SELECT item_key, SUM(CASE WHEN day >= ? THEN {_SALES_NET} ELSE 0 END), "
             f"SUM(CASE WHEN day >= ? THEN {_SALES_NET} ELSE 0 END), SUM(CASE WHEN day >= ? THEN {_SALES_NET} ELSE 0 END), "
-            f"SUM({_SALES_NET}), MAX(CASE WHEN kind = 'sale' THEN day END) FROM sales_lines WHERE day >= ? GROUP BY item_key",
-            (d_window, d90, d180, d365)):
-        sales[key] = {"name": None, "w": max(0, net_w), "n90": max(0, net_90), "n180": max(0, net_180), "n365": net_365, "last": last}
+            f"SUM({_SALES_NET}), MAX(CASE WHEN kind = 'sale' THEN day END), MIN(CASE WHEN kind = 'sale' AND day >= ? THEN day END) "
+            "FROM sales_lines WHERE day >= ? GROUP BY item_key",
+            (d_window, d90, d180, d90, d365)):
+        sales[key] = {"name": None, "w": max(0, net_w), "n90": max(0, net_90), "n180": max(0, net_180), "n365": net_365, "last": last,
+                      "repeat": first_90 is not None and first_90 != last}     # sold on at least two different days in the last 90
     unknown = [key for key in sales if key not in catalogue["items"]]       # names are only needed for designs the catalogue does not know
     for start in range(0, len(unknown), 500):
         chunk = unknown[start:start + 500]
@@ -6602,17 +6868,74 @@ def _stock_needs_compute(conn, settings):
     for key, after in conn.execute("SELECT item_key, qty_after FROM stock_events WHERE qty_after > qty_before AND day_ist >= ? ORDER BY day_ist, id", (d365,)):
         usual[key] = after                                         # the last one wins: the most recent restock
     keep_max = settings["keep_max"]
+    sell_again = _stock_sell_again(conn, covered_from)
+    last_year = {}                    # {item_key: net units in the 30 days that start a year before today}
+    year_ago = _ist_day_minus(365)
+    if covered_from is not None and covered_from <= year_ago:
+        last_year = {key: net for key, net in conn.execute(
+            f"SELECT item_key, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? AND day <= ? GROUP BY item_key",
+            (year_ago, _ist_day_minus(336))) if net > 0}
+
+    def on_hand(key):
+        return state[key][1] if key in state else 0
+
+    bought = _stock_last_bought(conn)
 
     def suggested(key):
-        if key in usual:
-            return min(keep_max, max(1, usual[key]))
-        return min(keep_max, max(1, int(math.ceil((sales.get(key) or {}).get("n90", 0) / 3.0))))
+        """How many to ORDER. If the shop has bought this design before: what it usually buys at a time (the median of its last
+        three purchases; on the shop's own April to November 2026 purchases this was right 63% of the time against 53% for the
+        rule below, and much nearer for fast sellers; on April 2025 to November 2026 it matched the next purchase exactly 69% of the
+        time and within 1 piece 92%). Otherwise up to the usual stock level (the last restock, else about a
+        month of sales), never above the most the shop keeps, less what is in stock now. At least 1."""
+        if key in bought:
+            return max(1, bought[key][2])
+        target = usual[key] if key in usual else int(math.ceil((sales.get(key) or {}).get("n90", 0) / 3.0))
+        return max(1, min(keep_max, max(1, target)) - on_hand(key))
+
+    def again_percent(units, repeat):
+        if not sell_again or units <= 0 or (units >= 3 and not repeat):      # one bulk bill says little about repeat sales
+            return None
+        return sell_again["groups"][_stock_again_group(units)]["percent"]
 
     def make_row(key, name, sold, window_days, last, since, car=None):
         entry = catalogue["items"].get(key)
-        return {"item_key": key, "item_name": entry[0] if entry else name or key, "car": car or _stock_car_of(key, catalogue), "sold": sold,
+        recent, repeat = (sales.get(key) or {}).get("n90", 0), (sales.get(key) or {}).get("repeat", False)
+        car = car or _stock_car_of(key, catalogue)
+        item_name = entry[0] if entry else name or key
+        return {"item_key": key, "item_name": item_name, "car": car, "kind": _stock_kind(item_name, car), "sold": sold,
                 "window_days": window_days, "last_sold": last, "sold_out_since": since, "open_order": orders.get(key),
-                "on_order_list": key in on_list, "suggested_qty": suggested(key)}
+                "on_order_list": key in on_list, "suggested_qty": suggested(key), "in_stock": on_hand(key), "sold_90": recent,
+                "repeat_90": repeat, "again_percent": again_percent(recent, repeat), "last_year": last_year.get(key),
+                "usual_buy": bought.get(key, (None, None, None))[2],
+                "last_bought": bought.get(key, (None, None, None))[0], "bought_qty": bought.get(key, (None, None, None))[1]}
+
+    wanted_out = [key for key, rec in sales.items() if key not in state and (rec["w"] >= settings["min_sold"] or rec["n90"] >= settings["first_min_sold"])]
+    out_days = _stock_out_days(conn, wanted_out)
+
+    def out_day(key):
+        """The day it ran out: seen by this site, else rebuilt from the records."""
+        return zero_events.get(key, (None, None))[1] or out_days.get(key)
+
+    # 0. order first: sells repeatedly (on different days) and has one piece or none. Best sellers first; an ordered one keeps its place
+    # (the page greys it and groups the list by kind of product).
+    first_keys = [key for key, rec in sales.items() if rec["n90"] >= settings["first_min_sold"] and rec["repeat"] and on_hand(key) <= 1]
+    recency = _stock_recency_weight(conn, first_keys, today)
+
+    def likely(key):
+        """Inside a group, the designs the shop is most likely to buy again come first: units that sold recently count more, and so does
+        a design the shop has bought on many days (a regular reorder). Checked on 20 months of the shop's books (April 2025 to November
+        2026, 6,394 weekly cases): after 5 or more earlier buys the shop bought the design again within 30 days 67% of the time, after
+        1 or 2 buys 41%. 0.4 per buy, up to 8 buys, ranked better than 0.2 up to 5 on both years' dates separately."""
+        return recency.get(key, 0.0) * (1 + STOCK_FIRST_BUY_BOOST * min(bought.get(key, (None, None, None, 0))[3], STOCK_FIRST_BUY_BOOST_MAX))
+
+    first_rows = []
+    for key in first_keys:                                                                       # one big bill is not steady selling: repeat is required
+        rec = sales[key]
+        first_rows.append(((-_stock_first_tier(rec["n90"]), -likely(key), -rec["n90"], on_hand(key), -_ordinal(rec["last"]), key),
+                           (key, rec["name"] or (state[key][0] if key in state else None), rec["n90"], 90, rec["last"],
+                            None if key in state else out_day(key), _stock_car_of(key, catalogue))))
+    first_rows.sort(key=lambda pair: pair[0])
+    first_rows = [entry for _sort, entry in first_rows]
 
     # 1. sold out: not in stock, sold enough in the window (or, with no sales covering the window, dropped to zero in it)
     candidates = {}
@@ -6628,7 +6951,7 @@ def _stock_needs_compute(conn, settings):
     for key, name in candidates.items():
         rec = sales.get(key) or {}
         net = rec.get("w", 0)
-        sold_rows.append(((-net, -_ordinal(rec.get("last")), key), (key, name, net, window, rec.get("last"), zero_events.get(key, (None, None))[1], _stock_car_of(key, catalogue))))
+        sold_rows.append(((-net, -_ordinal(rec.get("last")), key), (key, name, net, window, rec.get("last"), out_day(key), _stock_car_of(key, catalogue))))
     sold_rows = _stock_group_light(sold_rows)
 
     # 2. last piece: one left, and it sells
@@ -6650,8 +6973,10 @@ def _stock_needs_compute(conn, settings):
         in_stock = sum(1 for k in active if k in state)
         if in_stock * 100 <= settings["thin_ratio_percent"] * len(active):
             opens = interest.get(car_key, 0)
-            thin.append(((-opens, in_stock / len(active), car_name), {
-                "car_key": car_key, "car_name": car_name, "in_stock": in_stock, "active": len(active), "sold_out": len(active) - in_stock, "opens": opens}))
+            missing = sum(sales[k]["n90"] for k in active if k not in state and k in sales)     # what the missing designs sold lately
+            thin.append(((-opens, -missing, in_stock / len(active), car_name), {
+                "car_key": car_key, "car_name": car_name, "in_stock": in_stock, "active": len(active), "sold_out": len(active) - in_stock,
+                "opens": opens, "missing_sold_90": missing}))
     thin.sort(key=lambda pair: pair[0])
 
     def car_items(car_key):
@@ -6660,7 +6985,7 @@ def _stock_needs_compute(conn, settings):
         for key in (entry[1] if entry else []):
             if key not in state and key in sales and sales[key]["n365"] > 0:
                 rec = sales[key]
-                rows.append(((-rec["w"], -_ordinal(rec["last"]), key), make_row(key, rec["name"], rec["w"], window, rec["last"], zero_events.get(key, (None, None))[1])))
+                rows.append(((-rec["w"], -_ordinal(rec["last"]), key), make_row(key, rec["name"], rec["w"], window, rec["last"], out_day(key))))
         rows.sort(key=lambda pair: pair[0])
         return [row for _key, row in rows]
 
@@ -6675,8 +7000,9 @@ def _stock_needs_compute(conn, settings):
     history_note = None                                            # sales exist but do not reach back over the window yet
     if first_day is not None and not covers:
         history_note = f"Based on sales since {covered_from}. Older history is still loading."
-    return {"sold": sold_rows, "last": last_rows, "thin": [row for _key, row in thin], "car_items": car_items, "banner": banner,
-            "tracking": tracking, "settings": settings, "make_row": make_row, "history_note": history_note}
+    return {"first": first_rows, "sold": sold_rows, "last": last_rows, "thin": [row for _key, row in thin], "car_items": car_items,
+            "banner": banner, "tracking": tracking, "settings": settings, "make_row": make_row, "history_note": history_note,
+            "sell_again": sell_again}
 
 
 def _stock_group_light(pairs):
@@ -6700,18 +7026,19 @@ def _stock_tab_needs(conn, section, q, page, block, car):
             return entries
         return [e for e in entries if query in e[0] or query in _stock_item_key(e[6])]
 
-    lists = {"sold": keep_items(data["sold"]), "last": keep_items(data["last"]),
+    lists = {"first": keep_items(data["first"]), "sold": keep_items(data["sold"]), "last": keep_items(data["last"]),
              "thin": [r for r in data["thin"] if not query or query in r["car_key"]]}
     if block == "car_items":
         rows = data["car_items"](_stock_item_key(car))
     else:
         rows = lists[section]
     payload = _stock_page(rows, page)
-    if block != "car_items" and section in ("sold", "last"):
+    if block != "car_items" and section in ("first", "sold", "last"):
         make_row = data["make_row"]
         payload["rows"] = [make_row(*entry) for entry in payload["rows"]]       # the page's rows only
     payload.update(tab="needs", section=section, block=block, totals={name: len(rows_) for name, rows_ in lists.items()},
-                   settings=data["settings"], tracking=data["tracking"], banner=data["banner"], history_note=data["history_note"])
+                   settings=data["settings"], tracking=data["tracking"], banner=data["banner"], history_note=data["history_note"],
+                   sell_again=data["sell_again"])
     return payload
 
 
@@ -6740,6 +7067,14 @@ def _stock_tab_order(conn):
     for key, name, qty, note in draft:
         grouped.setdefault(_stock_group_name(key, name, catalogue, categories), []).append({
             "item_key": key, "item_name": name, "qty": qty, "note": note or "", "has_open_order": key in orders})
+    state = _stock_state_map(conn)
+    recent = {key: max(0, net) for key, net in conn.execute(
+        f"SELECT item_key, SUM({_SALES_NET}) FROM sales_lines WHERE day >= ? GROUP BY item_key", (_ist_day_minus(89),))} if draft else {}
+    has_sales = conn.execute("SELECT 1 FROM sales_lines LIMIT 1").fetchone() is not None
+    for items in grouped.values():
+        for item in items:
+            item["in_stock"] = state[item["item_key"]][1] if item["item_key"] in state else 0
+            item["sold_90"] = recent.get(item["item_key"], 0) if has_sales else None
     special = ("No category yet", "Other")
     order = sorted((g for g in grouped if g not in special), key=str.casefold) + [g for g in special if g in grouped]
     groups = [{"name": g, "items": grouped[g]} for g in order]
@@ -6768,12 +7103,41 @@ def _stock_tab_ordered(conn, page):
                   "WHERE status = 'received' AND received_at_utc >= ? ORDER BY received_at_utc DESC, id DESC LIMIT ?",
                   (cutoff, STOCK_MGMT_PAGE_SIZE))]
     payload = _stock_page([r[1] for r in rows], page)
+    for order in payload["rows"]:                                  # an unknown name is never marked received by itself
+        order["linked"] = _stock_item_is_known(conn, order["item_key"])
     payload.update(tab="ordered", open=payload.pop("rows"), recent=recent, tracking=_stock_tracking_info(conn),
                    can_undo=_stock_last_action(conn) is not None)
     return payload
 
 
-def _stock_tab_slow(conn, days, q, page):
+STOCK_SLOW_AGES = ((60, "2 to 3 months"), (90, "3 to 6 months"), (180, "over 6 months"))     # (from days, label)
+
+
+def _stock_slow_ages(rows):
+    """How long the slow designs have been waiting, for the summary above the list: each design in exactly one group."""
+    groups = [{"from_days": start, "label": label, "designs": 0, "pieces": 0} for start, label in STOCK_SLOW_AGES]
+    for _key, row in rows:
+        for group in reversed(groups):
+            if row["days_sitting"] >= group["from_days"]:
+                group["designs"] += 1
+                group["pieces"] += row["qty"]
+                break
+    return groups
+
+
+def _stock_slow_page(rows, page, order):
+    """`rows` is [(longest-waiting sort key, row)]. Sorts them (longest waiting, or most pieces first) and returns one
+    page, with the totals for the whole list."""
+    if order == "pieces":
+        rows.sort(key=lambda pair: (-pair[1]["qty"], pair[0]))
+    else:
+        rows.sort(key=lambda pair: pair[0])
+    payload = _stock_page([row for _key, row in rows], page)
+    payload["summary"] = {"designs": len(rows), "pieces": sum(row["qty"] for _key, row in rows), "ages": _stock_slow_ages(rows)}
+    return payload
+
+
+def _stock_tab_slow(conn, days, q, page, order="waiting", min_qty=1):
     """Items in stock that have not sold for at least `days` days. From the sales history when it reaches back at least
     that far (last day with a 'sale' line; an item never sold in that history counts from the history's first day);
     otherwise from the stock changes the site has seen, with the 'tracking only since' message."""
@@ -6784,20 +7148,23 @@ def _stock_tab_slow(conn, days, q, page):
     if first_day and (today - datetime.strptime(first_day, "%Y-%m-%d").date()).days >= days:
         last_sale = {row[0]: row[1] for row in conn.execute("SELECT item_key, MAX(day) FROM sales_lines WHERE kind = 'sale' GROUP BY item_key")}
         arrived = {row[0]: row[1] for row in conn.execute("SELECT item_key, MAX(day_ist) FROM stock_events WHERE qty_before = 0 AND qty_after > 0 GROUP BY item_key")}
+        bought = _stock_last_bought(conn)
         rows = []
         for key, (name, qty) in _stock_state_map(conn).items():
-            if query and query not in key:
+            if (query and query not in key) or qty < min_qty:
                 continue
             since = last_sale.get(key) or first_day
-            if arrived.get(key) and arrived[key] > since:                 # it came into stock after its last sale: it has only just started waiting
-                since = arrived[key]
+            came = max(arrived.get(key) or "", bought.get(key, ("",))[0])
+            if came > since:                                              # it came into stock after its last sale: it has only just started waiting
+                since = came
             sitting = (today - datetime.strptime(since, "%Y-%m-%d").date()).days
             if sitting >= days:
                 rows.append(((-sitting, -qty, key), {"item_key": key, "item_name": name, "qty": qty, "last_sold": last_sale.get(key),
-                                                     "last_decrease": last_sale.get(key), "days_sitting": sitting}))
-        rows.sort(key=lambda pair: pair[0])
-        payload = _stock_page([row for _key, row in rows], page)
-        payload.update(tab="slow", days=days, tracking=tracking, source="sales")
+                                                     "last_decrease": last_sale.get(key), "days_sitting": sitting,
+                                                     "last_bought": bought.get(key, (None, None, None))[0], "bought_qty": bought.get(key, (None, None, None))[1]}))
+        payload = _stock_slow_page(rows, page, order)
+        payload["summary"]["never_sold"] = sum(1 for _key, row in rows if not row["last_sold"])
+        payload.update(tab="slow", days=days, tracking=tracking, source="sales", sales_since=first_day)
         return payload
     payload = {"tab": "slow", "days": days, "tracking": tracking, "source": "stock_changes"}
     if tracking["stock_since"] is None or tracking["stock_days"] < days:
@@ -6816,16 +7183,15 @@ def _stock_tab_slow(conn, days, q, page):
         "SELECT item_key, MAX(day_ist) FROM stock_events WHERE qty_before = 0 AND qty_after > 0 GROUP BY item_key")}
     rows = []
     for key, (name, qty) in _stock_state_map(conn).items():
-        if query and query not in key:
+        if (query and query not in key) or qty < min_qty:
             continue
         sitting_since = max(datetime.strptime(d, "%Y-%m-%d").date() for d in
                             (last_decrease.get(key) or tracking["stock_since"], last_arrival.get(key) or tracking["stock_since"]))
         sitting = (today - max(sitting_since, started)).days
         if sitting >= days:
-            rows.append((-sitting, -qty, key, {"item_key": key, "item_name": name, "qty": qty,
-                                              "last_decrease": last_decrease.get(key), "days_sitting": sitting}))
-    rows.sort(key=lambda r: r[:3])
-    payload.update(_stock_page([r[3] for r in rows], page))
+            rows.append(((-sitting, -qty, key), {"item_key": key, "item_name": name, "qty": qty,
+                                                 "last_decrease": last_decrease.get(key), "days_sitting": sitting}))
+    payload.update(_stock_slow_page(rows, page, order))
     return payload
 
 
@@ -6845,15 +7211,21 @@ def _stock_mgmt_args():
     if section not in STOCK_NEEDS_SECTIONS:
         raise _StockMgmtError("Unknown section")
     days = args.get("days", 60, type=int)
-    if days not in (60, 90):
-        raise _StockMgmtError("Days must be 60 or 90")
+    if days not in (60, 90, 180):
+        raise _StockMgmtError("Days must be 60, 90 or 180")
     block = args.get("block", "")
     if block not in ("", "car_items"):
         raise _StockMgmtError("Unknown block")
     car = (args.get("car") or "").strip()
     if len(car) > 200:
         raise _StockMgmtError("Car name is too long")
-    return dict(tab=tab, q=q, page=page, section=section, days=days, block=block, car=car)
+    sort = args.get("sort", "waiting")
+    if sort not in STOCK_SLOW_SORTS:
+        raise _StockMgmtError("Unknown sort order")
+    min_qty = args.get("min_qty", 1, type=int)
+    if min_qty not in (1, 2):
+        raise _StockMgmtError("min_qty must be 1 or 2")
+    return dict(tab=tab, q=q, page=page, section=section, days=days, block=block, car=car, sort=sort, min_qty=min_qty)
 
 
 def _stock_mgmt_json_body():
@@ -6892,7 +7264,7 @@ def stock_mgmt_data():
                     return _stock_tab_order(conn)
                 if tab == "ordered":
                     return _stock_tab_ordered(conn, params["page"])
-                return _stock_tab_slow(conn, params["days"], params["q"], params["page"])
+                return _stock_tab_slow(conn, params["days"], params["q"], params["page"], params["sort"], params["min_qty"])
         return jsonify(_stock_mgmt_cached(key, compute))
     except Exception as exc:
         return _stock_mgmt_failure(exc)
@@ -6974,16 +7346,58 @@ def _stock_export_workbook(conn, what):
     return wb, "orders-" + today.isoformat()
 
 
+def _stock_import_template():
+    """A blank sheet for Import from Excel. Only the headings are on the first sheet, so nothing in it is imported."""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Orders"
+    _xl_header(ws, 1, ("Item", "Quantity", "Ordered on", "Expected", "Note"), (56, 12, 16, 16, 40))
+    help_sheet = wb.create_sheet("How to fill in")
+    help_sheet.column_dimensions["A"].width = 100
+    for row, line in enumerate((
+            "Type one order per row on the Orders sheet. Item and Quantity are needed; the other columns can be left empty.",
+            "Item: the design's name as it is in Tally. A name the website does not know is kept, but is not marked received by itself.",
+            "Ordered on and Expected: a date such as 31/12/2026 (day first). An empty Ordered on means today.",
+            "Then on the website: Stock Management, Ordered, Import from Excel. You can check everything before it is saved."), start=1):
+        _xl_set(help_sheet, row, 1, line)
+    return wb
+
+
+def _stock_sales_csv(conn):
+    """Every stored sales line as CSV: day, sale or return, item, quantity and an anonymous bill number. This is all the
+    site has about sales; no accounts, passwords, customers or prices are in it."""
+    import csv
+    import io
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\r\n")
+    writer.writerow(("day", "kind", "item", "quantity", "bill"))
+    safe = lambda value: "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value   # never a spreadsheet formula
+    for day, kind, name, qty, voucher in conn.execute(
+            "SELECT day, kind, item_name, qty, voucher_key FROM sales_lines ORDER BY day, voucher_key, kind, item_key"):
+        writer.writerow((day, kind, safe(name or ""), qty, voucher[:16]))
+    return BytesIO(text.getvalue().encode("utf-8-sig"))
+
+
 @app.route("/admin/stock_mgmt/export")
 @admin_required
 def stock_mgmt_export():
-    """Excel download of the order list (?what=order, the default) or of the placed orders (?what=ordered)."""
+    """Excel download of the order list (?what=order, the default), of the placed orders (?what=ordered) or of a blank
+    order sheet to fill in and import (?what=template); ?what=sales is the stored sales lines as CSV."""
     try:
         what = request.args.get("what", "order")
-        if what not in ("order", "ordered"):
+        if what not in ("order", "ordered", "template", "sales"):
             raise _StockMgmtError("Unknown export")
-        with db.get_connection() as conn:
-            workbook, stem = _stock_export_workbook(conn, what)
+        if what == "sales":
+            with db.get_connection() as conn:
+                content = _stock_sales_csv(conn)
+            return send_file(content, mimetype="text/csv", as_attachment=True,
+                             download_name="sales-history-" + _today_ist_date().isoformat() + ".csv")
+        if what == "template":
+            workbook, stem = _stock_import_template(), "order-sheet-to-fill-in"
+        else:
+            with db.get_connection() as conn:
+                workbook, stem = _stock_export_workbook(conn, what)
         buffer = BytesIO()
         workbook.save(buffer)
         buffer.seek(0)
@@ -7053,6 +7467,39 @@ def _stock_note(value):
     return value.strip()
 
 
+STOCK_ADD_MANY_MAX = STOCK_MGMT_MAX_LINES       # a whole group, however many pages of it are shown
+
+
+def _stock_draft_add_many(body):
+    """{"items": [{"item_name", "qty"}]}: puts several designs on the order list at once. One that is already there keeps
+    the quantity and note the admin gave it. Every item is checked first; one bad item adds none."""
+    items = body.get("items")
+    if not isinstance(items, list) or not items or len(items) > STOCK_ADD_MANY_MAX:
+        raise _StockMgmtError(f"Choose from 1 to {STOCK_ADD_MANY_MAX} designs")
+    wanted = {}
+    for item in items:
+        name = item.get("item_name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name.strip() or len(name) > 300:
+            raise _StockMgmtError("Item name is missing")
+        qty = _stock_whole(item.get("qty"), 1, STOCK_MGMT_MAX_QTY)
+        if qty is None:
+            raise _StockMgmtError(f"Quantity must be a whole number from 1 to {STOCK_MGMT_MAX_QTY}")
+        wanted[_stock_item_key(name)] = (name.strip(), qty)
+    now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
+    added = 0
+    with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
+        if not all(_stock_item_is_known(conn, key) for key in wanted):
+            raise _StockMgmtError("That item is not in the catalogue")
+        catalogue = _stock_catalogue()["items"]
+        for key, (name, qty) in wanted.items():
+            state = conn.execute("SELECT item_name FROM stock_state WHERE item_key = ?", (key,)).fetchone()
+            canonical = catalogue[key][0] if key in catalogue else (state[0] if state else name)
+            added += conn.execute("INSERT OR IGNORE INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, ?, NULL, ?)",
+                                  (key, canonical, qty, now_text)).rowcount
+    _stock_mgmt_cache_clear()
+    return {"added": added, "already": len(wanted) - added}
+
+
 @app.route("/admin/stock_mgmt/draft", methods=["POST"])
 @admin_required
 def stock_mgmt_draft():
@@ -7060,6 +7507,8 @@ def stock_mgmt_draft():
     try:
         body = _stock_mgmt_json_body()
         action = body.get("action")
+        if action == "add_many":
+            return jsonify(dict({"ok": True}, **_stock_draft_add_many(body)))
         if action not in ("add", "update", "remove"):
             raise _StockMgmtError("Unknown action")
         name = body.get("item_name") if action == "add" else body.get("item_key")
@@ -7153,6 +7602,15 @@ def _stock_undo(conn):
             if line:
                 conn.execute("INSERT OR REPLACE INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, ?, ?, ?)",
                              (line[0], line[1], line[2], line[3], line[4]))
+    elif kind == "import":
+        conn.executemany("DELETE FROM restock_orders WHERE id = ? AND status = 'ordered'",     # received since: left alone
+                         [(order_id,) for order_id in action.get("order_ids", [])])
+    elif kind == "reopen":
+        conn.execute("UPDATE restock_orders SET status = 'received', received_at_utc = ?, qty_received = ? WHERE id = ? AND status = 'ordered'",
+                     (action.get("received_at"), action.get("qty_received"), action["id"]))
+    elif kind == "rest":
+        if conn.execute("DELETE FROM restock_orders WHERE id = ? AND status = 'ordered'", (action["new_id"],)).rowcount:
+            conn.execute("UPDATE restock_orders SET qty_ordered = ? WHERE id = ?", (action["qty_ordered"], action["id"]))
     elif kind in ("receive", "cancel"):
         conn.execute("UPDATE restock_orders SET status = 'ordered', received_at_utc = NULL, qty_received = NULL WHERE id = ?", (action["id"],))
     elif kind == "expected":
@@ -7161,17 +7619,43 @@ def _stock_undo(conn):
     return {"undone": kind}
 
 
+def _stock_reopen_order(conn, order_id, only_rest):
+    """For an order shown as received. The site marks an order received whenever that design's stock goes up, which can be
+    only part of it, or no delivery at all (a customer's return). only_rest keeps waiting for the pieces still missing;
+    otherwise the whole order is open again."""
+    row = conn.execute("SELECT item_key, item_name, qty_ordered, ordered_at_utc, expected_date, status, received_at_utc, qty_received, note "
+                       "FROM restock_orders WHERE id = ?", (order_id,)).fetchone()
+    if row is None:
+        raise _StockMgmtError("That order was not found", 404)
+    key, name, qty_ordered, ordered_at, expected, status, received_at, qty_received, note = tuple(row)
+    if status != "received":
+        raise _StockMgmtError("Only an order shown as received can be put back", 409)
+    if only_rest:
+        missing = qty_ordered - (qty_received or 0)
+        if missing <= 0:
+            raise _StockMgmtError("Nothing of that order is still missing", 409)
+        new_id = conn.execute(
+            "INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc, expected_date, status, note) "
+            "VALUES (?, ?, ?, ?, ?, 'ordered', ?)", (key, name, missing, ordered_at, expected, note)).lastrowid
+        conn.execute("UPDATE restock_orders SET qty_ordered = ? WHERE id = ?", (qty_received, order_id))
+        _stock_set_last_action(conn, {"type": "rest", "id": order_id, "new_id": new_id, "qty_ordered": qty_ordered})
+        return {"waiting_for": missing}
+    conn.execute("UPDATE restock_orders SET status = 'ordered', received_at_utc = NULL, qty_received = NULL WHERE id = ?", (order_id,))
+    _stock_set_last_action(conn, {"type": "reopen", "id": order_id, "received_at": received_at, "qty_received": qty_received})
+    return {"waiting_for": qty_ordered}
+
+
 @app.route("/admin/stock_mgmt/orders", methods=["POST"])
 @admin_required
 def stock_mgmt_orders():
-    """Orders. {"action": "place"|"receive"|"cancel"|"expected"|"undo", ...}"""
+    """Orders. {"action": "place"|"receive"|"cancel"|"expected"|"reopen"|"rest"|"undo", ...}"""
     try:
         body = _stock_mgmt_json_body()
         action = body.get("action")
-        if action not in ("place", "receive", "cancel", "expected", "undo"):
+        if action not in ("place", "receive", "cancel", "expected", "reopen", "rest", "undo"):
             raise _StockMgmtError("Unknown action")
         order_id = qty_received = expected = None
-        if action in ("receive", "cancel", "expected"):
+        if action in ("receive", "cancel", "expected", "reopen", "rest"):
             order_id = _stock_whole(body.get("id"), 1, 2 ** 31)
             if order_id is None:
                 raise _StockMgmtError("Order number is missing")
@@ -7186,6 +7670,8 @@ def stock_mgmt_orders():
                 result = _stock_place_orders(conn, body)
             elif action == "undo":
                 result = _stock_undo(conn)
+            elif action in ("reopen", "rest"):
+                result = _stock_reopen_order(conn, order_id, action == "rest")
             else:
                 _id, status, qty_ordered, previous_expected = _stock_order_row(conn, order_id)
                 if status != "ordered":
@@ -7207,6 +7693,133 @@ def stock_mgmt_orders():
         return _stock_mgmt_failure(exc)
 
 
+# ---- importing orders made outside the website, from an Excel file (order_import.py reads it)
+STOCK_IMPORT_MAX_BODY_BYTES = 2500000
+STOCK_IMPORT_MAX_SUGGESTED = 200             # names given suggestions per file; the search is the slow part
+
+
+def _stock_design_names(conn):
+    """{item_key: display name} of every design the site knows: the catalogue, then the stock, then the sales."""
+    names = {key: entry[0] for key, entry in _stock_catalogue()["items"].items()}
+    for query in ("SELECT item_key, item_name FROM stock_state",
+                  "SELECT item_key, MAX(item_name) FROM sales_lines GROUP BY item_key"):
+        for key, name in conn.execute(query):
+            names.setdefault(key, name or key)
+    return names
+
+
+def _stock_import_preview(conn, parsed):
+    """Adds to every line of the file the design it is linked to, suggestions when there is none, and the open orders
+    that design already has (so the same file is not imported twice by accident). Changes nothing."""
+    import order_import
+    names = _stock_design_names(conn)
+    finder = order_import.NameFinder(names)
+    open_orders = {}
+    for key, qty, ordered_at in conn.execute(
+            "SELECT item_key, qty_ordered, ordered_at_utc FROM restock_orders WHERE status = 'ordered' ORDER BY ordered_at_utc, id"):
+        moment = _parse_utc(ordered_at)
+        open_orders.setdefault(key, []).append({"qty": qty, "ordered_on": _ist_date(moment).isoformat() if moment else None})
+    bought = {}                    # {item_key: [(day, qty)]}: what came in, from the purchase records
+    for key, day, qty in conn.execute("SELECT item_key, day, SUM(CASE WHEN kind = 'purchase' THEN qty ELSE -qty END) FROM purchase_lines "
+                                      "GROUP BY item_key, day ORDER BY item_key, day"):
+        if qty > 0:
+            bought.setdefault(key, []).append((day, qty))
+    lines, suggested = [], 0
+    for line in parsed["lines"]:
+        typed = _stock_item_key(line["name"])
+        key, match = finder.find(typed)
+        came = [(day, qty) for day, qty in bought.get(key or typed, []) if day >= line["ordered_on"]]
+        suggestions = []
+        if key is None and suggested < STOCK_IMPORT_MAX_SUGGESTED:
+            suggested += 1
+            suggestions = [{"item_key": other, "item_name": names[other]} for other in finder.suggest(typed)]
+        existing = open_orders.get(key or typed, [])
+        lines.append({"row": line["row"], "file_name": line["name"], "item_name": names[key] if key else line["name"], "match": match,
+                      "qty": line["qty"], "ordered_on": line["ordered_on"], "expected_date": line["expected_date"], "note": line["note"],
+                      "warnings": line["warnings"], "suggestions": suggestions, "open_orders": existing[:5],
+                      "already_there": any(o["qty"] == line["qty"] and o["ordered_on"] == line["ordered_on"] for o in existing),
+                      "arrived_qty": sum(qty for _day, qty in came), "arrived_on": came[0][0] if came else None})
+    return {"sheet": parsed["sheet"], "columns": parsed["columns"], "lines": lines, "skipped": parsed["skipped"],
+            "skipped_count": parsed["skipped_count"]}
+
+
+def _stock_import_lines(body):
+    """The lines the admin confirmed, validated. Raises _StockMgmtError; nothing is saved unless every line is good."""
+    import order_import
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not lines or len(lines) > order_import.MAX_ORDERS:
+        raise _StockMgmtError("Choose the orders to import")
+    today = _today_ist_date().isoformat()
+    clean = []
+    for line in lines:
+        name = line.get("item_name") if isinstance(line, dict) else None
+        if not isinstance(name, str) or not name.strip() or len(name) > order_import.MAX_NAME:
+            raise _StockMgmtError("An item name is missing or too long")
+        qty = _stock_whole(line.get("qty"), 1, STOCK_MGMT_MAX_QTY)
+        if qty is None:
+            raise _StockMgmtError(f"Quantity must be a whole number from 1 to {STOCK_MGMT_MAX_QTY}")
+        ordered_on = _stock_date_text(line.get("ordered_on"), allow_empty=True) or today
+        if ordered_on > today:
+            raise _StockMgmtError("An order date cannot be in the future")
+        clean.append((" ".join(name.split()), qty, ordered_on, _stock_date_text(line.get("expected_date"), allow_empty=True),
+                      _stock_note(line.get("note")) or None))
+    return clean
+
+
+def _stock_import_save(conn, lines):
+    names = _stock_design_names(conn)
+    now = _stock_now_utc()
+    today = _today_ist_date().isoformat()
+    order_ids = []
+    for name, qty, ordered_on, expected, note in lines:
+        key = _stock_item_key(name)
+        # an earlier day is stored as its noon in India; today keeps the real time
+        ordered_at = now.strftime("%Y-%m-%dT%H:%M:%S") if ordered_on == today else ordered_on + "T06:30:00"
+        cursor = conn.execute(
+            "INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc, expected_date, status, note) "
+            "VALUES (?, ?, ?, ?, ?, 'ordered', ?)", (key, names.get(key, name), qty, ordered_at, expected, note))
+        order_ids.append(cursor.lastrowid)
+    _stock_set_last_action(conn, {"type": "import", "order_ids": order_ids})
+    return {"imported": len(order_ids)}
+
+
+@app.route("/admin/stock_mgmt/import", methods=["POST"])
+@admin_required
+def stock_mgmt_import():
+    """Orders made outside the website. {"action": "preview", "file": <the .xlsx as base64>} reads the file and changes
+    nothing; {"action": "save", "lines": [...]} stores the lines the admin confirmed. JSON only, like every other change."""
+    try:
+        if (request.content_length or 0) > STOCK_IMPORT_MAX_BODY_BYTES:
+            raise _StockMgmtError("The file is too big. An order sheet should be under 1.5 MB.", 413)
+        body = _stock_mgmt_json_body()
+        action = body.get("action")
+        if action == "preview":
+            import base64
+            import order_import
+            content = body.get("file")
+            try:
+                data = base64.b64decode(content, validate=True) if isinstance(content, str) else b""
+            except ValueError:
+                data = b""
+            if not data:
+                raise _StockMgmtError("Choose an Excel file")
+            try:
+                parsed = order_import.read_orders(data, _today_ist_date())
+            except order_import.ImportProblem as problem:
+                raise _StockMgmtError(str(problem))
+            with db.get_connection() as conn:
+                return jsonify(_stock_import_preview(conn, parsed))
+        if action == "save":
+            lines = _stock_import_lines(body)
+            with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
+                result = _stock_import_save(conn, lines)
+            _stock_mgmt_cache_clear()
+            return jsonify(dict({"ok": True}, **result))
+        raise _StockMgmtError("Unknown action")
+    except Exception as exc:
+        return _stock_mgmt_failure(exc)
+
+
 # ============================================================
 # SALES INTAKE (Stock Management v2)
 # ============================================================
@@ -7217,7 +7830,7 @@ SALES_MAX_BODY_BYTES = 3 * 1024 * 1024
 SALES_MAX_LINES = 30000
 SALES_MAX_RANGE_DAYS = 400
 SALES_MAX_QTY = 1000000
-SALES_RETENTION_DAYS = 800
+SALES_RETENTION_DAYS = 1900           # about five years, so that previous years can be compared once they are loaded
 SALES_DB_TIMEOUT_SECONDS = 5
 SALES_LOCK_TIMEOUT_SECONDS = 5
 SALES_GUARD_EMPTY_MIN_STORED = 50          # an empty push over this many stored lines in its range is refused
@@ -7239,7 +7852,7 @@ def _sales_day(value):
         return None
 
 
-def _validate_sales_payload(payload):
+def _validate_sales_payload(payload, kinds=("sale", "return")):
     """Checks a pushed sales body and returns (clean, error). `clean` = {company, from, to, rows}; rows are
     (voucher_key, day, kind, item_key, item_name, qty) with duplicates inside the request (same voucher, kind and
     cleaned item name) summed. `error` is a short fixed sentence naming the field and the line number; it never holds
@@ -7256,6 +7869,8 @@ def _validate_sales_payload(payload):
         return None, "to must be a date like 2026-01-31"
     if first > last:
         return None, "from must not be after to"
+    if not isinstance(payload.get("older", False), bool):
+        return None, "older must be true or false"
     if (last - first).days > SALES_MAX_RANGE_DAYS:
         return None, f"the range must be at most {SALES_MAX_RANGE_DAYS} days"
     lines = payload.get("lines")
@@ -7276,8 +7891,8 @@ def _validate_sales_payload(payload):
         if not first <= day <= last:
             return None, f"line {index}: d must lie inside from and to"
         kind = row.get("k")
-        if kind not in ("sale", "return"):
-            return None, f"line {index}: k must be sale or return"
+        if kind not in kinds:
+            return None, f"line {index}: k must be {kinds[0]} or {kinds[1]}"
         name = row.get("i")
         if not isinstance(name, str) or not name.strip() or len(name) > 200:
             return None, f"line {index}: i must be 1 to 200 characters"
@@ -7295,7 +7910,7 @@ def _validate_sales_payload(payload):
         else:
             merged[slot] = [voucher, day.isoformat(), kind, item_key, re.sub(r"\s+", " ", name).strip(), qty]
     rows = [tuple(entry) for entry in merged.values()]
-    return {"company": company, "from": first.isoformat(), "to": last.isoformat(), "rows": rows}, None
+    return {"company": company, "from": first.isoformat(), "to": last.isoformat(), "rows": rows, "older": payload.get("older", False)}, None
 
 
 @contextmanager
@@ -7335,7 +7950,7 @@ def _json_dict(text):
     return value if isinstance(value, dict) else None
 
 
-def _sales_record_refusal(conn, status, message, payload=None, clean=None):
+def _sales_record_refusal(conn, status, message, payload=None, clean=None, stream="sales"):
     """Remembers the shop's last refused push. Called only once the intake token was accepted. `clean` (a validated push) or
     `payload` (whatever the body was, possibly broken) give the range and the number of lines when they can be told."""
     first = last = count = None
@@ -7345,31 +7960,31 @@ def _sales_record_refusal(conn, status, message, payload=None, clean=None):
         first = payload.get("from") if _sales_day(payload.get("from")) else None
         last = payload.get("to") if _sales_day(payload.get("to")) else None
         count = len(payload["lines"]) if isinstance(payload.get("lines"), list) else None
-    _capture_meta_set(conn, "sales_last_refused", json.dumps({
+    _capture_meta_set(conn, stream + "_last_refused", json.dumps({
         "utc": _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S"), "status": status, "reason": str(message)[:120],
         "from": first, "to": last, "lines": count}))
 
 
-def _sales_refused_after_token(message, status, payload=None):
+def _sales_refused_after_token(message, status, payload=None, stream="sales"):
     """A refusal that happens before the push is applied (too large, invalid): record it, then answer. Recording never changes the answer."""
     try:
         with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
-            _sales_record_refusal(conn, status, message, payload)
+            _sales_record_refusal(conn, status, message, payload, stream=stream)
         _stock_mgmt_cache_clear()
     except Exception:
         pass
     return _sales_refusal(message, status)
 
 
-def _sales_extend_coverage(conn, first, last):
+def _sales_extend_coverage(conn, first, last, stream="sales"):
     """sales_covered_from = the earliest day the pushes have reached WITHOUT A GAP. The first push sets it; a push that touches or
     overlaps the covered stretch (it ends no earlier than the day before it starts) moves it back; a push after a gap leaves it."""
-    covered = _capture_meta_get(conn, "sales_covered_from")
+    covered = _capture_meta_get(conn, stream + "_covered_from")
     covered_day = _sales_day(covered)
     if covered_day is None:
-        _capture_meta_set(conn, "sales_covered_from", first)
+        _capture_meta_set(conn, stream + "_covered_from", first)
     elif first < covered and _sales_day(last) >= covered_day - timedelta(days=1):
-        _capture_meta_set(conn, "sales_covered_from", first)
+        _capture_meta_set(conn, stream + "_covered_from", first)
 
 
 def _sales_coverage_start(conn, first_stored_day):
@@ -7379,8 +7994,88 @@ def _sales_coverage_start(conn, first_stored_day):
     return covered if _sales_day(covered) is not None else first_stored_day
 
 
-@app.route("/admin/intake/sales", methods=["POST"])
-def intake_sales():
+# The two streams the shop sends. Their lines live in separate tables; everything else about taking them in is the same.
+INTAKE_STREAMS = {"sales": {"table": "sales_lines", "kinds": ("sale", "return"), "word": "sales"},
+                  "purchases": {"table": "purchase_lines", "kinds": ("purchase", "purchase_return"), "word": "purchase"}}
+
+
+def _first_current_day(conn, table, stream):
+    """The first day of the CURRENT company's lines: everything up to <stream>_older_until came from older years."""
+    older_until = _capture_meta_get(conn, stream + "_older_until") or ""
+    return conn.execute(f"SELECT MIN(day) FROM {table} WHERE day > ?", (older_until,)).fetchone()[0]
+
+
+def _older_year_refusal(conn, pinned, clean, stream="sales"):
+    """Why a push for an older year cannot be taken, or None. An older year is another Tally company (the shop starts a
+    new one each year). It may only add days BEFORE the current company's own lines, so it can never change them."""
+    if not pinned:
+        return "an older year can only be added after the current company's sales have arrived", 409
+    if pinned == clean["company"]:
+        return "this is the current company, not an older year", 409
+    if not clean["rows"]:
+        return "an older year push must have lines", 422
+    # before the current company's own first line of THIS stream (the two can begin on different days); a stream with none
+    # yet is held to the other one's start
+    order = (("sales_lines", "sales"), ("purchase_lines", "purchases")) if stream == "sales" else (("purchase_lines", "purchases"), ("sales_lines", "sales"))
+    start = next((day for day in (_first_current_day(conn, table, name) for table, name in order) if day), None)
+    if start is None or clean["to"] >= start:
+        return "an older year may only add days before the current company's sales begin", 409
+    return None
+
+
+def _store_intake(conn, stream, clean, force):
+    """Replaces the stored lines of the pushed range inside one transaction. Returns (refusal or None, lines replaced)."""
+    table = INTAKE_STREAMS[stream]["table"]
+    rows, first, last = clean["rows"], clean["from"], clean["to"]
+    pinned = _capture_meta_get(conn, "sales_company_hash")
+    older_until = _capture_meta_get(conn, stream + "_older_until")
+    delete_from = first
+    if clean["older"]:
+        refused = _older_year_refusal(conn, pinned, clean, stream)
+        if refused:
+            return refused, 0
+    elif pinned and pinned != clean["company"]:
+        return ("company mismatch", 409), 0
+    elif older_until and first <= older_until:
+        # The current company sends empty months from before its first entry. They must not wipe an older year: its days
+        # are only replaced when this push really has lines on them.
+        overlapping = [row[1] for row in rows if row[1] <= older_until]
+        if not overlapping:
+            delete_from = (_sales_day(older_until) + timedelta(days=1)).isoformat()
+        else:
+            before = (_sales_day(min(overlapping)) - timedelta(days=1)).isoformat()
+            delete_from = min(overlapping)
+            older_until = min(older_until, before)
+            _capture_meta_set(conn, stream + "_older_until", older_until)
+    stored = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE day BETWEEN ? AND ?", (delete_from, last)).fetchone()[0]
+    if not force and ((not rows and stored >= SALES_GUARD_EMPTY_MIN_STORED)
+                      or (stored >= SALES_GUARD_SHRINK_MIN_STORED and len(rows) * 100 < SALES_GUARD_SHRINK_PERCENT * stored)):
+        logger.warning("Cloud %s intake: push refused (%d lines pushed, %d stored in %s..%s)", INTAKE_STREAMS[stream]["word"],
+                       len(rows), stored, first, last)
+        return (f"this push would remove most of the stored {INTAKE_STREAMS[stream]['word']} lines", 422), 0
+    if not pinned:
+        _capture_meta_set(conn, "sales_company_hash", clean["company"])
+    deleted = conn.execute(f"DELETE FROM {table} WHERE day BETWEEN ? AND ?", (delete_from, last)).rowcount
+    conn.executemany(f"INSERT OR REPLACE INTO {table} (voucher_key, day, kind, item_key, item_name, qty) VALUES (?, ?, ?, ?, ?, ?)", rows)
+    now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
+    summary = json.dumps({"utc": now_text, "from": first, "to": last, "lines": len(rows)})
+    if clean["older"]:                      # "last received" stays about the current company: it is the shop's health sign
+        _capture_meta_set(conn, stream + "_older_until", max(older_until or "", last))
+        _capture_meta_set(conn, stream + "_older_last", summary)
+    else:
+        _capture_meta_set(conn, stream + "_last_sync_utc", now_text)
+        _capture_meta_set(conn, stream + "_last_from", first)
+        _capture_meta_set(conn, stream + "_last_to", last)
+        _capture_meta_set(conn, stream + "_last_accepted", summary)
+    _sales_extend_coverage(conn, first, last, stream)
+    today = _today_ist()
+    if _capture_meta_get(conn, f"last_{stream}_prune_day_ist") != today:      # once per IST day, never per push
+        conn.execute(f"DELETE FROM {table} WHERE day < ?", (_ist_day_minus(SALES_RETENTION_DAYS),))
+        _capture_meta_set(conn, f"last_{stream}_prune_day_ist", today)
+    return None, deleted
+
+
+def _line_intake(stream):
     expected_token = Config.INTAKE_SYNC_TOKEN
     if not expected_token:
         return jsonify({"error": "Intake sync is not configured. Set INTAKE_SYNC_TOKEN in .env to enable it."}), 403
@@ -7389,66 +8084,55 @@ def intake_sales():
         return jsonify({"error": "Invalid or missing intake token."}), 403
 
     if request.content_length is not None and request.content_length > SALES_MAX_BODY_BYTES:
-        return _sales_refused_after_token("body too large", 413)
+        return _sales_refused_after_token("body too large", 413, stream=stream)
     raw = request.stream.read(SALES_MAX_BODY_BYTES + 1)
     if len(raw) > SALES_MAX_BODY_BYTES:
-        return _sales_refused_after_token("body too large", 413)
+        return _sales_refused_after_token("body too large", 413, stream=stream)
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         payload = None
-    clean, error = _validate_sales_payload(payload)
+    clean, error = _validate_sales_payload(payload, INTAKE_STREAMS[stream]["kinds"])
     if error is not None:
-        return _sales_refused_after_token(error, 422, payload)
+        return _sales_refused_after_token(error, 422, payload, stream=stream)
 
     force = request.headers.get("X-Intake-Force") == "1"
     rows = clean["rows"]
+    word = INTAKE_STREAMS[stream]["word"]
     if not _SALES_INTAKE_LOCK.acquire(timeout=SALES_LOCK_TIMEOUT_SECONDS):
         return jsonify({"error": "busy"}), 503
     try:
-        refused = None
         with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
-            pinned = _capture_meta_get(conn, "sales_company_hash")
-            stored = conn.execute("SELECT COUNT(*) FROM sales_lines WHERE day BETWEEN ? AND ?", (clean["from"], clean["to"])).fetchone()[0]
-            if pinned and pinned != clean["company"]:
-                refused = ("company mismatch", 409)
-            elif not force and ((not rows and stored >= SALES_GUARD_EMPTY_MIN_STORED)
-                                or (stored >= SALES_GUARD_SHRINK_MIN_STORED and len(rows) * 100 < SALES_GUARD_SHRINK_PERCENT * stored)):
-                logger.warning("Cloud sales intake: push refused (%d lines pushed, %d stored in %s..%s)",
-                               len(rows), stored, clean["from"], clean["to"])
-                refused = ("this push would remove most of the stored sales lines", 422)
+            refused, deleted = _store_intake(conn, stream, clean, force)
             if refused:
-                _sales_record_refusal(conn, refused[1], refused[0], clean=clean)
-            else:
-                if not pinned:
-                    _capture_meta_set(conn, "sales_company_hash", clean["company"])
-                deleted = conn.execute("DELETE FROM sales_lines WHERE day BETWEEN ? AND ?", (clean["from"], clean["to"])).rowcount
-                conn.executemany("INSERT OR REPLACE INTO sales_lines (voucher_key, day, kind, item_key, item_name, qty) VALUES (?, ?, ?, ?, ?, ?)", rows)
-                now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
-                _capture_meta_set(conn, "sales_last_sync_utc", now_text)
-                _capture_meta_set(conn, "sales_last_from", clean["from"])
-                _capture_meta_set(conn, "sales_last_to", clean["to"])
-                _capture_meta_set(conn, "sales_last_accepted", json.dumps({"utc": now_text, "from": clean["from"], "to": clean["to"], "lines": len(rows)}))
-                _sales_extend_coverage(conn, clean["from"], clean["to"])
-                today = _today_ist()
-                if _capture_meta_get(conn, "last_sales_prune_day_ist") != today:      # once per IST day, never per push
-                    conn.execute("DELETE FROM sales_lines WHERE day < ?", (_ist_day_minus(SALES_RETENTION_DAYS),))
-                    _capture_meta_set(conn, "last_sales_prune_day_ist", today)
+                _sales_record_refusal(conn, refused[1], refused[0], clean=clean, stream=stream)
         _stock_mgmt_cache_clear()
         if refused:
             return _sales_refusal(*refused)
-        logger.info("Cloud sales intake: %s..%s, %d lines (%d replaced)", clean["from"], clean["to"], len(rows), deleted)
+        logger.info(f"Cloud {word} intake: %s..%s, %d lines (%d replaced)%s", clean["from"], clean["to"], len(rows), deleted,
+                    " from an older year" if clean["older"] else "")
         return jsonify({"ok": True, "from": clean["from"], "to": clean["to"], "deleted": deleted, "inserted": len(rows)})
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc).lower() or "busy" in str(exc).lower():
             return jsonify({"error": "busy"}), 503
-        logger.warning("Cloud sales intake failed (%s)", type(exc).__name__)
-        return jsonify({"error": "Could not store the sales data."}), 500
+        logger.warning("Cloud %s intake failed (%s)", word, type(exc).__name__)
+        return jsonify({"error": f"Could not store the {word} data."}), 500
     except Exception as exc:
-        logger.warning("Cloud sales intake failed (%s)", type(exc).__name__)      # class name only: never item names or paths
-        return jsonify({"error": "Could not store the sales data."}), 500
+        logger.warning("Cloud %s intake failed (%s)", word, type(exc).__name__)      # class name only: never item names or paths
+        return jsonify({"error": f"Could not store the {word} data."}), 500
     finally:
         _SALES_INTAKE_LOCK.release()
+
+
+@app.route("/admin/intake/sales", methods=["POST"])
+def intake_sales():
+    return _line_intake("sales")
+
+
+@app.route("/admin/intake/purchases", methods=["POST"])
+def intake_purchases():
+    """Bought lines, in the same shape as the sales push with k = "purchase" or "purchase_return"."""
+    return _line_intake("purchases")
 
 
 def _sales_status_payload():
@@ -7460,6 +8144,8 @@ def _sales_status_payload():
             "SELECT substr(day, 1, 7), COUNT(DISTINCT voucher_key), "
             "COALESCE(SUM(CASE WHEN kind = 'sale' THEN qty END), 0), COALESCE(SUM(CASE WHEN kind = 'return' THEN qty END), 0) "
             "FROM sales_lines GROUP BY substr(day, 1, 7) ORDER BY 1")]
+        bought_lines, bought_first, bought_last = conn.execute("SELECT COUNT(*), MIN(day), MAX(day) FROM purchase_lines").fetchone()
+        older_until = _capture_meta_get(conn, "sales_older_until")
         sold = [row[0] for row in conn.execute("SELECT DISTINCT item_key FROM sales_lines")]
         known = set(_stock_catalogue()["items"]) | set(_stock_state_map(conn))
     unmatched = sorted(key for key in sold if key not in known)
@@ -7490,6 +8176,8 @@ def _sales_status_payload():
         "first_day": first_day, "last_day": last_day, "total_lines": total, "vouchers": vouchers, "items": items,
         "months": months, "unmatched_count": len(unmatched), "unmatched_samples": unmatched[:20],
         "company_pin": pin[:6] if pin else None,
+        "purchases": {"lines": bought_lines, "first_day": bought_first, "last_day": bought_last},
+        "older_until": older_until,
     }
 
 
@@ -7497,7 +8185,9 @@ def _sales_status_payload():
 @admin_required
 def stock_mgmt_sales_status():
     try:
-        return jsonify(_stock_mgmt_cached(("sales_status", get_data_versions()["data_version"]), _sales_status_payload))
+        payload = _stock_mgmt_cached(("sales_status", get_data_versions()["data_version"]), _sales_status_payload)
+        shop_lines = _shop_status_lines()          # not cached: it changes with every push
+        return jsonify(dict(payload, shop_lines=shop_lines) if shop_lines else payload)
     except Exception as exc:
         return _stock_mgmt_failure(exc)
 
@@ -7605,6 +8295,7 @@ def intake_sync_data():
     global FEEDER_LAST_SEEN_AT
     FEEDER_LAST_SEEN_AT = datetime.now()
     _persist_feeder_last_seen(FEEDER_LAST_SEEN_AT)
+    _remember_shop_status(request.headers.get(shop_status.HEADER))
 
     logger.info(
         "Cloud intake: received and applied pushed data (%d cars, %d hierarchy rows, %d stock rows)",

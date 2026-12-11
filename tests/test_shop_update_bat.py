@@ -162,7 +162,7 @@ class ShopUpdateBat(unittest.TestCase):
         except OSError:
             return ""
 
-    def run_bat(self, s, form, wait="60", cut=0):
+    def run_bat(self, s, form, wait="60", cut=0, backfill_answers="N"):
         data = self.bat
         if cut:
             data = b"\n".join(data.rstrip(b"\n").split(b"\n")[:-cut]) + b"\n"
@@ -174,7 +174,8 @@ class ShopUpdateBat(unittest.TestCase):
         env = dict(s["env"], SHOP_UPDATE_WAIT_SECONDS=wait)
         if s.get("nogit"):
             env["PATH"] = os.path.join(os.environ["SystemRoot"], "System32") + ";" + os.environ["SystemRoot"]
-        r = subprocess.run(["cmd.exe", "/c", os.path.join(s["shop"], "SHOP_UPDATE.bat")], cwd=s["shop"], env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=600)
+        r = subprocess.run(["cmd.exe", "/c", os.path.join(s["shop"], "SHOP_UPDATE.bat")], cwd=s["shop"], env=env, capture_output=True,
+                           input=(backfill_answers + "\r\n").encode(), timeout=600)
         out = (r.stdout + r.stderr).decode("cp437", "replace").replace("\r", "")
         self.assertNotIn(TOKEN, out, "the sync token must never be printed")
         self.assertNotIn(TOKEN, self.read(s, "SHOP_UPDATE_log.txt"))
@@ -200,6 +201,7 @@ class ShopUpdateBat(unittest.TestCase):
         self.assertEqual(git(s["shop"], "rev-parse", "HEAD"), s["new"])
         env = self.env_bytes(s).decode().splitlines()
         self.assertEqual([l for l in env if l.upper().startswith("MACHINE_ROLE")], ["MACHINE_ROLE=feeder"])
+        self.assertEqual([l for l in env if l.upper().startswith("SALES_BACKFILL=")], ["SALES_BACKFILL=off"])
         bk = [d for d in os.listdir(s["shop"]) if d.startswith("SHOP_UPDATE_BACKUP_")]
         self.assertEqual(len(bk), 1); self.assertTrue(os.path.exists(os.path.join(s["shop"], bk[0], ".env")))
         self.assertTrue(os.path.exists(os.path.join(s["shop"], bk[0], "data", "cache.json")))
@@ -255,6 +257,40 @@ class ShopUpdateBat(unittest.TestCase):
             with self.subTest(form):
                 self.check_good(form, env_lines=("MACHINE_ROLE=feeder",))
 
+    def test_the_backfill_choice_is_saved_and_it_is_the_only_question(self):
+        s = self.build(env_lines=("MACHINE_ROLE=feeder",))
+        code, out = self.run_bat(s, "crlf", backfill_answers="Y")
+        self.assertEqual(code, 0, out[-1500:])
+        self.assertIn("one past month an hour in shop hours", out)
+        self.assertIn("Automatic historical sales backfill is set to on.", out)
+        self.assertNotIn("even during shop hours", out)
+        env = self.env_bytes(s).decode().splitlines()
+        self.assertEqual([l for l in env if l.upper().startswith("SALES_BACKFILL=")], ["SALES_BACKFILL=on"])
+        self.assertFalse(os.path.exists(os.path.join(s["shop"], "data", "sales_sync_backfill_now.flag")))
+
+    def test_an_existing_backfill_choice_is_kept_and_not_asked_again(self):
+        s = self.build(env_lines=("MACHINE_ROLE=feeder", "SALES_BACKFILL=off"))
+        code, out = self.run_bat(s, "lf", backfill_answers="")
+        self.assertEqual(code, 0, out[-1500:])
+        self.assertNotIn("Enable automatic historical sales backfill?", out)
+        self.assertIn("Automatic historical sales backfill is set to off.", out)
+        self.assertEqual(self.env_bytes(s).decode().splitlines().count("SALES_BACKFILL=off"), 1)
+
+    def test_an_env_file_without_a_final_line_break_still_updates(self):
+        for lines in (("MACHINE_ROLE=feeder",), ()):
+            with self.subTest(role_line=bool(lines)):
+                s = self.build(env_lines=lines)
+                path = os.path.join(s["shop"], ".env")
+                raw = open(path, "rb").read().rstrip(b"\r\n")
+                open(path, "wb").write(raw)
+                self.start_old_feeder(s)
+                code, out = self.run_bat(s, "crlf", backfill_answers="N")
+                self.assertEqual(code, 0, out[-1500:])
+                after = self.env_bytes(s).decode().splitlines()
+                for line in raw.decode().splitlines():
+                    self.assertIn(line, after, "no existing line may be joined to the new one")
+                self.assertIn("SALES_BACKFILL=off", after)
+
     def test_pip_failure_rolls_back(self):
         for form in self.FORMS:
             with self.subTest(form):
@@ -302,7 +338,7 @@ class ShopUpdateBat(unittest.TestCase):
 
     def tally_down_run(self, form, press_key):
         """Run with Tally closed, stdin open: the update must stop and wait; nothing may change until a key is pressed."""
-        s = self.build(tally_down=True); before = self.env_bytes(s)
+        s = self.build(tally_down=True, env_lines=("MACHINE_ROLE=feeder", "SALES_BACKFILL=off")); before = self.env_bytes(s)
         data = self.bat.replace(b"\n", b"\r\n") if form == "crlf" else self.bat
         open(os.path.join(s["shop"], "SHOP_UPDATE.bat"), "wb").write(data)
         proc = subprocess.Popen(["cmd.exe", "/c", os.path.join(s["shop"], "SHOP_UPDATE.bat")], cwd=s["shop"], env=dict(s["env"], SHOP_UPDATE_WAIT_SECONDS="10"),
@@ -362,7 +398,7 @@ class ShopUpdateBat(unittest.TestCase):
         raw = open(BAT, "rb").read()
         self.assertTrue(all(b < 128 for b in raw), "pure ASCII"); self.assertFalse(raw.startswith(b"\xef\xbb\xbf")); self.assertNotIn(b"\t", raw)
         lines = raw.decode().replace("\r\n", "\n").rstrip("\n").split("\n")
-        self.assertLessEqual(len(lines), 150, "keep it short enough to paste")
+        self.assertLessEqual(len(lines), 200, "keep it short enough to paste")
         self.assertTrue(lines[0].startswith("rem SHOP_UPDATE.bat  version 20")); self.assertEqual(lines[-1], "rem END-OF-SHOP-UPDATE")
 
 

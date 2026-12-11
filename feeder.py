@@ -28,6 +28,9 @@ refresh_feeder_now.bat) is noticed within a couple of seconds and removed after 
 successful refresh. Every full refresh logs its reason (startup, timer, new item,
 manual) and how long Tally took.
 
+Older years: the shop keeps one Tally company per year. While an OLDER one is selected in Tally no stock is sent (it
+would replace today's on the website); its sales and purchases are sent as history instead (older_years.py).
+
 Every cycle is wrapped in try/except, so an unreachable Tally or a failed push
 just logs and retries next cycle. Run it forever under Windows Task Scheduler
 (see FEEDER_SETUP.md), which restarts it if the process ever dies.
@@ -127,7 +130,9 @@ def _wait(seconds, handled_flag_mtime):
             return
 
 
-_sales = {"sync": None, "last_error": None}
+_sales = {"sync": None, "purchases": None, "last_error": None}
+_company = {"watch": None, "older": None, "warned": None}
+OLDER_YEAR_WAIT_SECONDS = 60
 _stock_seen = {"fingerprint": None}
 SALES_ERROR_LOG_SECONDS = 600
 
@@ -145,15 +150,58 @@ def stock_changed_since_last_cycle():
     return changed
 
 
+def selected_company():
+    """("home" or "older", info, home record) for the company selected in Tally. Never raises: any problem means "home",
+    so the stock keeps being sent exactly as before."""
+    try:
+        if _company["watch"] is None:
+            import older_years
+            _company["watch"] = older_years.CompanyWatch()
+        return _company["watch"].check()
+    except Exception as exc:
+        logger.warning("Company watch error: %s", type(exc).__name__)
+        return "home", None, None
+
+
+def run_older_year_step(info, home):
+    """While an older year is selected: warn that stock is paused (every 10 minutes) and send one month of its history,
+    if it is the same shop's company and SALES_OLDER_YEARS is not off. Never raises."""
+    now = time.monotonic()
+    if _company["warned"] is None or now - _company["warned"] >= SALES_ERROR_LOG_SECONDS:
+        _company["warned"] = now
+        logger.warning("Tally has an OLDER year's company selected: stock is NOT being sent. Select the current company "
+                       "again when you have finished with the old one.")
+    try:
+        import older_years
+        import sales_sync
+        if os.environ.get("SALES_OLDER_YEARS", "on").strip().lower() == "off" or sales_sync.SalesSettings.from_environment().mode != "on":
+            return
+        if older_years.base_name(info["name"]) != (home or {}).get("base"):
+            logger.info("Older year: this company's name is not the shop's, so nothing of it is sent")
+            return
+        sync = _company["older"]
+        if sync is None or sync.info["name"] != info["name"]:
+            current = sales_sync.SalesSync.from_environment().state.get("first_line_day")
+            sync = _company["older"] = older_years.OlderYearSync(info, first_current_day=current)
+        sync.step()
+    except Exception as exc:
+        logger.warning("Older year error: %s", type(exc).__name__)
+
+
 def run_sales_step(stock_ok, stock_changed=True):
-    """One cycle's worth of the shop-side sales sync (sales_sync.py). Imported lazily, so a broken or missing module can never
-    stop the stock feeder. Never raises. Returns the seconds the sales work took (0.0 when it did nothing)."""
+    """One cycle's worth of the shop-side sales and purchase sync (sales_sync.py). Imported lazily, so a broken or missing
+    module can never stop the stock feeder. Never raises. Returns the seconds the work took (0.0 when it did nothing)."""
     started = time.monotonic()
     try:
         if _sales["sync"] is None:
             import sales_sync
             _sales["sync"] = sales_sync.SalesSync.from_environment()
         label = _sales["sync"].step(stock_ok, stock_changed)
+        if label is None:                       # the sales had nothing to read: the purchases may use this cycle
+            if _sales["purchases"] is None:
+                import sales_sync
+                _sales["purchases"] = sales_sync.PurchaseSync.from_environment()
+            label = _sales["purchases"].step(stock_ok, stock_changed)
     except Exception as exc:
         now = time.monotonic()
         if _sales["last_error"] is None or now - _sales["last_error"] >= SALES_ERROR_LOG_SECONDS:
@@ -222,6 +270,12 @@ def main():
     last_full_refresh_ok = None
     watch = NewItemWatch()
     while True:
+        kind, info, home = selected_company()
+        if kind == "older":                      # never send an old year's stock: only its history
+            run_older_year_step(info, home)
+            _wait(min(site.ITEM_EXPORT_INTERVAL, OLDER_YEAR_WAIT_SECONDS), _flag_mtime())
+            continue
+        _company["warned"] = _company["older"] = None
         flag = _flag_mtime()
         if last_full_refresh_ok is None:
             reason = "startup"

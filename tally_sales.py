@@ -1,7 +1,17 @@
 """Reads SALES vouchers and CREDIT NOTES from Tally (local HTTP/XML) for the shop-side sales sync, ONE CALENDAR MONTH at a time.
+The same reader, with stream="purchases", reads PURCHASE vouchers and DEBIT NOTES (what came in, and what went back to a
+supplier). Delivery notes are not read: in this company the sales voucher is what moves the stock, and counting the notes too
+would count the same goods twice (checked against Tally's own Stock Summary).
 
-Why whole calendar months: on the real Tally a Voucher collection ignores SVFROMDATE/SVTODATE and "$Date" comparisons in a filter do
-not work, but "$$MonthOfDate:$Date = M AND $$YearOfDate:$Date = Y" does. Only whole calendar months are ever requested.
+Every request reads the company that is SELECTED in Tally. No request ever names a company: asking TallyPrime for a company that
+is not loaded crashes it.
+
+Why whole calendar months: "$Date" comparisons in a filter do not work, but "$$MonthOfDate:$Date = M AND $$YearOfDate:$Date = Y"
+does. Only whole calendar months are ever requested.
+Why the request also names the month's first and last day (SVFROMDATE/SVTODATE): a Voucher collection only sees the period Tally is
+showing (Alt+F2), unless the request gives its own dates. The upgraded TallyPrime (checked 10 Dec 2026, laptop period 1 Apr 2026)
+reads a 2025 month this way exactly as when the period covered it; an older Tally ignores the dates and answers for its period only,
+so nothing changes there. The month filter stays as well, so either way only that month comes back.
 Why the base type: the company renames its voucher types (SALES-HO and its children, Credit Note ...), so a voucher is a sale or a
 return because Tally says so ($$IsSales / $$IsCreditNote on the voucher type), never because of its name.
 
@@ -35,6 +45,17 @@ VOUCHER_COLLECTION = "Sales Sync Vouchers"
 VOUCHER_FILTER = "SalesSyncOnlySalesAndCreditNotes"
 TYPE_CONDITION = "$$IsSales:$VoucherTypeName OR $$IsCreditNote:$VoucherTypeName"
 
+# What each stream reads: the filter, the two flags Tally computes for each voucher, and what a line of each is called.
+STREAMS = {
+    "sales": {"condition": TYPE_CONDITION, "filter": VOUCHER_FILTER, "kinds": ("sale", "return"),
+              "computes": (("IsSalesFlag", "$$IsSales"), ("IsCreditNoteFlag", "$$IsCreditNote"))},
+    "purchases": {"condition": "$$IsPurchase:$VoucherTypeName OR $$IsDebitNote:$VoucherTypeName", "filter": "SalesSyncOnlyPurchasesAndDebitNotes",
+                  "kinds": ("purchase", "purchase_return"),
+                  "computes": (("IsPurchaseFlag", "$$IsPurchase"), ("IsDebitNoteFlag", "$$IsDebitNote"))},
+}
+COMPANY_DATES_COLLECTION = "Sales Sync Company Dates"
+PERIOD_COLLECTION = "Sales Sync Period"
+
 
 class TallyReadError(Exception):
     """Tally answered, but with an error or with something that is not readable."""
@@ -67,11 +88,24 @@ def company_hash(name):
 
 
 # ------------------------------------------------------------------------------------------------ requests
-def _envelope(collection_id, collection_xml, system_xml=""):
+def _envelope(collection_id, collection_xml, system_xml="", variables_xml=""):
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE>"
-        f"<ID>{collection_id}</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        f"<ID>{collection_id}</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{variables_xml}"
         f"</STATICVARIABLES><TDL><TDLMESSAGE>{collection_xml}{system_xml}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>")
+
+
+_MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def month_dates_xml(year, month):
+    """The month's first and last day as Tally date variables, written the way Tally reads them (1-Apr-2025)."""
+    import calendar
+    year, month = int(year), int(month)
+    last = calendar.monthrange(year, month)[1]
+    name = _MONTH_NAMES[month - 1]
+    return (f'<SVFROMDATE TYPE="Date">1-{name}-{year}</SVFROMDATE>'
+            f'<SVTODATE TYPE="Date">{last}-{name}-{year}</SVTODATE>')
 
 
 def build_company_request():
@@ -82,21 +116,23 @@ def build_company_request():
     return _envelope(COMPANY_COLLECTION, collection)
 
 
-def month_formula(year, month):
-    """The filter: sales and credit notes (by base type) of ONE calendar month. Month and year are written as plain integers."""
-    return f"({TYPE_CONDITION}) AND $$MonthOfDate:$Date = {int(month)} AND $$YearOfDate:$Date = {int(year)}"
+def month_formula(year, month, stream="sales"):
+    """The filter: the stream's two voucher kinds (by base type) of ONE calendar month. Month and year are written as plain integers."""
+    return f"({STREAMS[stream]['condition']}) AND $$MonthOfDate:$Date = {int(month)} AND $$YearOfDate:$Date = {int(year)}"
 
 
-def build_voucher_request(year, month):
-    """Sales vouchers and credit notes dated in the calendar month year/month. No date variables are sent (Tally ignores them)."""
+def build_voucher_request(year, month, stream="sales"):
+    """The stream's vouchers dated in the calendar month year/month. The month's dates are sent too, so a Tally that honours them
+    answers even for a month outside the period it is showing."""
+    spec = STREAMS[stream]
     collection = (
         f'<COLLECTION NAME="{VOUCHER_COLLECTION}" ISMODIFY="No"><TYPE>Voucher</TYPE>'
         "<FETCH>Date, GUID, VoucherNumber, VoucherTypeName, IsCancelled, IsOptional, AllInventoryEntries.StockItemName, "
         "AllInventoryEntries.BilledQty, AllInventoryEntries.ActualQty</FETCH>"
-        "<COMPUTE>IsSalesFlag : $$IsSales:$VoucherTypeName</COMPUTE><COMPUTE>IsCreditNoteFlag : $$IsCreditNote:$VoucherTypeName</COMPUTE>"
-        f"<FILTER>{VOUCHER_FILTER}</FILTER></COLLECTION>")
-    system = f'<SYSTEM TYPE="Formulae" NAME="{VOUCHER_FILTER}">{month_formula(year, month)}</SYSTEM>'
-    return _envelope(VOUCHER_COLLECTION, collection, system)
+        + "".join(f"<COMPUTE>{flag} : {test}:$VoucherTypeName</COMPUTE>" for flag, test in spec["computes"])
+        + f"<FILTER>{spec['filter']}</FILTER></COLLECTION>")
+    system = f'<SYSTEM TYPE="Formulae" NAME="{spec["filter"]}">{month_formula(year, month, stream)}</SYSTEM>'
+    return _envelope(VOUCHER_COLLECTION, collection, system, month_dates_xml(year, month))
 
 
 # ------------------------------------------------------------------------------------------------ parsing
@@ -160,7 +196,7 @@ def new_stats():
             "bytes": 0, "seconds": 0.0}
 
 
-def _handle_voucher(voucher, year, month, lines, stats):
+def _handle_voucher(voucher, year, month, lines, stats, stream="sales"):
     stats["vouchers_read"] += 1
     try:
         day = datetime.strptime(_text(voucher, "DATE"), "%Y%m%d").date()
@@ -170,7 +206,8 @@ def _handle_voucher(voucher, year, month, lines, stats):
     if (day.year, day.month) != (year, month):
         stats["dropped_out_of_range"] += 1     # expected to stay 0: the month condition is Tally's job
         return
-    is_sale, is_return = _yes(_text(voucher, "ISSALESFLAG")), _yes(_text(voucher, "ISCREDITNOTEFLAG"))
+    spec = STREAMS[stream]
+    is_sale, is_return = (_yes(_text(voucher, flag.upper())) for flag, _test in spec["computes"])
     if not (is_sale or is_return):
         stats["skipped_other_type"] += 1
         return
@@ -180,7 +217,7 @@ def _handle_voucher(voucher, year, month, lines, stats):
     if _yes(_text(voucher, "ISOPTIONAL")):
         stats["skipped_optional"] += 1
         return
-    kind = "sale" if is_sale else "return"
+    kind = spec["kinds"][0 if is_sale else 1]
     type_name = _text(voucher, "VOUCHERTYPENAME") or voucher.attrib.get("VCHTYPE", "")
     key = voucher_key(_text(voucher, "GUID"), type_name, day, _text(voucher, "VOUCHERNUMBER"))
     stats["sale_vouchers" if is_sale else "credit_notes"] += 1
@@ -194,11 +231,11 @@ def _handle_voucher(voucher, year, month, lines, stats):
         lines.append({"voucher_key": key, "day": day, "kind": kind, "item": item, "qty": qty})
 
 
-def parse_vouchers(xml_text, year, month):
+def parse_vouchers(xml_text, year, month, stream="sales"):
     """(lines, stats) from Tally's answer for the calendar month year/month. A line is {"voucher_key", "day", "kind", "item", "qty"}.
     Everything is read with iterparse and each <VOUCHER> is cleared as soon as it is handled, so a big answer stays small in memory.
     Cancelled and optional vouchers, vouchers that are neither a sale nor a credit note, vouchers without a date and vouchers dated
-    outside the month are left out and counted."""
+    outside the month are left out and counted. In the stats, "sale_vouchers" and "credit_notes" count the stream's two kinds."""
     data = _prepare(xml_text).encode("utf-8")
     lines, stats = [], new_stats()
     try:
@@ -206,7 +243,7 @@ def parse_vouchers(xml_text, year, month):
             if element.tag == "LINEERROR":
                 raise TallyReadError("Tally answered with an error")
             if element.tag == "VOUCHER":
-                _handle_voucher(element, year, month, lines, stats)
+                _handle_voucher(element, year, month, lines, stats, stream)
                 element.clear()
     except ET.ParseError as exc:
         raise TallyReadError("Tally's answer is not readable XML") from exc
@@ -225,6 +262,67 @@ def parse_company(xml_text):
     for element in root.iter("SALESSYNCCURRENT"):
         if element.text and element.text.strip():
             return element.text.strip()
+    return None
+
+
+def build_company_dates_request():
+    """The loaded companies with when their books begin and the day of their last entry, and which one is selected."""
+    collection = (
+        f'<COLLECTION NAME="{COMPANY_DATES_COLLECTION}" ISMODIFY="No"><TYPE>Company</TYPE>'
+        "<NATIVEMETHOD>Name</NATIVEMETHOD><NATIVEMETHOD>BooksFrom</NATIVEMETHOD><NATIVEMETHOD>EndingAt</NATIVEMETHOD>"
+        "<COMPUTE>SalesSyncCurrent : $$CurrentCompany</COMPUTE></COLLECTION>")
+    return _envelope(COMPANY_DATES_COLLECTION, collection)
+
+
+def _tally_date(text):
+    """A date as Tally writes it: 20260401, or 1-Apr-2026 / 1-Apr-26 / 01-04-2026 (None for anything else)."""
+    text = (text or "").strip()
+    for pattern in ("%Y%m%d", "%d-%b-%Y", "%d-%b-%y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(text, pattern).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_company_dates(xml_text):
+    """{"name", "books_from", "last_entry"} of the selected company, or None when Tally does not say which it is. A date
+    Tally leaves out is None."""
+    try:
+        root = ET.fromstring(_prepare(xml_text))
+    except ET.ParseError as exc:
+        raise TallyReadError("Tally's answer is not readable XML") from exc
+    for company in root.iter("COMPANY"):
+        selected = (company.findtext("SALESSYNCCURRENT") or "").strip()
+        name = (company.attrib.get("NAME") or company.findtext("NAME") or "").strip()
+        if selected and name == selected:
+            return {"name": selected, "books_from": _tally_date(company.findtext("BOOKSFROM")),
+                    "last_entry": _tally_date(company.findtext("ENDINGAT"))}
+    return None
+
+
+def build_period_request():
+    """The period Tally is showing (the one set with F2 on the Gateway): the dates of ##SVFromDate and ##SVToDate. Voucher reads only
+    see this period, whatever the company holds."""
+    collection = (
+        f'<COLLECTION NAME="{PERIOD_COLLECTION}" ISMODIFY="No"><TYPE>Company</TYPE><NATIVEMETHOD>Name</NATIVEMETHOD>'
+        "<COMPUTE>SalesSyncCurrent : $$CurrentCompany</COMPUTE>"
+        "<COMPUTE>SalesSyncPeriodFrom : ##SVFromDate</COMPUTE><COMPUTE>SalesSyncPeriodTo : ##SVToDate</COMPUTE></COLLECTION>")
+    return _envelope(PERIOD_COLLECTION, collection)
+
+
+def parse_period(xml_text):
+    """(first day, last day) of the period Tally is showing, or None when Tally does not say (or says something unreadable)."""
+    try:
+        root = ET.fromstring(_prepare(xml_text))
+    except ET.ParseError as exc:
+        raise TallyReadError("Tally's answer is not readable XML") from exc
+    for company in root.iter("COMPANY"):
+        selected = (company.findtext("SALESSYNCCURRENT") or "").strip()
+        name = (company.attrib.get("NAME") or company.findtext("NAME") or "").strip()
+        if selected and name == selected:
+            first, last = _tally_date(company.findtext("SALESSYNCPERIODFROM")), _tally_date(company.findtext("SALESSYNCPERIODTO"))
+            return (first, last) if first and last and first <= last else None
     return None
 
 
@@ -253,10 +351,11 @@ def _session_post(session, url, xml, timeout, retry_pause=CONNECTION_RETRY_PAUSE
 
 
 class TallyReader:
-    """Reads one calendar month of sales lines, and the company name, from Tally's local HTTP server."""
+    """Reads one calendar month of lines (stream "sales" or "purchases"), and the selected company, from Tally's local HTTP server."""
 
     def __init__(self, tally_url=None, voucher_timeout=VOUCHER_TIMEOUT_SECONDS, company_timeout=COMPANY_TIMEOUT_SECONDS,
-                 retry_pause=CONNECTION_RETRY_PAUSE_SECONDS):
+                 retry_pause=CONNECTION_RETRY_PAUSE_SECONDS, stream="sales"):
+        self.stream = stream
         self._url = tally_url
         self.voucher_timeout = voucher_timeout
         self.company_timeout = company_timeout
@@ -286,12 +385,20 @@ class TallyReader:
         except TallyReadError:
             return None
 
+    def period(self):
+        """(first day, last day) of the period Tally is showing, or None (see parse_period)."""
+        return parse_period(self._post(build_period_request(), self.company_timeout)[0])
+
+    def company_dates(self):
+        """The selected company's name, when its books begin and its last entry (see parse_company_dates), or None."""
+        return parse_company_dates(self._post(build_company_dates_request(), self.company_timeout)[0])
+
     def fetch_month(self, year, month):
         """(lines, stats) for the sales and credit notes dated in the calendar month year/month. Raises TallyUnreachable,
         TallyTimeout or TallyReadError. Only the filtered request exists: the unfiltered one (every voucher type) is far too big."""
         started = time.monotonic()
-        text, size = self._post(build_voucher_request(year, month), self.voucher_timeout)
-        lines, stats = parse_vouchers(text, year, month)
+        text, size = self._post(build_voucher_request(year, month, self.stream), self.voucher_timeout)
+        lines, stats = parse_vouchers(text, year, month, self.stream)
         stats["bytes"], stats["seconds"] = size, time.monotonic() - started
         self.last_stats = stats
         if stats["fractional"]:
@@ -301,11 +408,10 @@ class TallyReader:
         return lines, stats
 
 
-_default_reader = None
+_default_readers = {}
 
 
-def default_reader():
-    global _default_reader
-    if _default_reader is None:
-        _default_reader = TallyReader()
-    return _default_reader
+def default_reader(stream="sales"):
+    if stream not in _default_readers:
+        _default_readers[stream] = TallyReader(stream=stream)
+    return _default_readers[stream]
