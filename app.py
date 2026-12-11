@@ -3821,6 +3821,7 @@ def needs_image_matching_queue():
 
 
 @app.route("/api/resolve_car_from_folder")
+@admin_required
 def resolve_car_from_folder():
     folder = (request.args.get("folder") or "").strip()
     if not folder:
@@ -4359,6 +4360,7 @@ def _unmapped_images_for_queue(limit):
 
 
 @app.route("/train")
+@admin_required
 def train():
     load_error = ensure_data_loaded()
     if load_error:
@@ -4746,6 +4748,7 @@ def category_badge_regen_status():
 
 
 @app.route("/get_unmapped_images")
+@admin_required
 def get_unmapped_images_route():
     limit = _coerce_limit(request.args.get("limit", default=1, type=int), default_value=1)
     after = request.args.get("after", type=int)
@@ -4765,6 +4768,7 @@ def get_unmapped_images_route():
 
 
 @app.route("/train_images")
+@admin_required
 def train_images():
     # When a car folder is selected, return all images for that folder.
     # Without a folder filter, return only unmapped images (legacy behavior).
@@ -5820,6 +5824,7 @@ def get_share_image_badged(image_id):
 
 
 @app.route("/get_current_mapping_image")
+@admin_required
 def get_current_mapping_image():
     stock_item_name = request.args.get("stock_item", "")
     if not stock_item_name:
@@ -5845,6 +5850,7 @@ def get_current_mapping_image():
 
 
 @app.route("/suggest_match/<int:image_id>")
+@admin_required
 def suggest_match_route(image_id):
     return jsonify({"error": "AI suggestion is disabled for now"}), 410
 
@@ -5944,6 +5950,7 @@ def remove_missing_images():
 
 
 @app.route("/mapping_stats")
+@admin_required
 def mapping_stats():
     stats = db.get_mapping_stats()
     if _current_role() == "admin":

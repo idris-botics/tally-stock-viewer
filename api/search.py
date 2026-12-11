@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, session
 
 from utils.normalize import extract_car_base_name, normalize_text, strip_shelf_code_for_display
 
@@ -114,6 +114,8 @@ def search_cars():
 
 @search_bp.route("/api/search_car_folders")
 def search_car_folders():
+    if session.get("role") != "admin":      # Training Mode only; the same answer as app._admin_denied()
+        return jsonify({"error": "admin access required"}), 403
     page = request.args.get("page", 1, type=int)
     per_page = min(max(request.args.get("per_page", 30, type=int), 1), 50)
     query = request.args.get("q", "")
@@ -127,6 +129,8 @@ def search_car_folders():
 
 @search_bp.route("/api/get_stock_items_for_car")
 def get_stock_items_for_car():
+    if session.get("role") != "admin":      # Training Mode only; the same answer as app._admin_denied()
+        return jsonify({"error": "admin access required"}), 403
     car_full = request.args.get("car", "")
     hierarchy_lookup = _dependencies.get("get_stock_items_for_car_from_hierarchy")
     items = hierarchy_lookup(car_full) if hierarchy_lookup is not None else None

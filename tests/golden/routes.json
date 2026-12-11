@@ -3112,11 +3112,11 @@
   "type": "application/json"
  },
  "dealer GET /api/get_stock_items_for_car": {
-  "body": "e83401ab9d",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 202,
+  "len": 34,
   "location": "",
-  "status": 200,
+  "status": 403,
   "type": "application/json"
  },
  "dealer GET /api/list_product_categories": {
@@ -3152,11 +3152,11 @@
   "type": "application/json"
  },
  "dealer GET /api/resolve_car_from_folder": {
-  "body": "47d1f0fa6e",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 13,
+  "len": 34,
   "location": "",
-  "status": 200,
+  "status": 403,
   "type": "application/json"
  },
  "dealer GET /api/search_all_stock_items": {
@@ -3168,11 +3168,11 @@
   "type": "application/json"
  },
  "dealer GET /api/search_car_folders": {
-  "body": "7c03af94a4",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 76,
+  "len": 34,
   "location": "",
-  "status": 200,
+  "status": 403,
   "type": "application/json"
  },
  "dealer GET /api/search_cars": {
@@ -3224,11 +3224,11 @@
   "type": "application/json"
  },
  "dealer GET /get_current_mapping_image": {
-  "body": "05f787bd09",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 105,
+  "len": 34,
   "location": "",
-  "status": 200,
+  "status": 403,
   "type": "application/json"
  },
  "dealer GET /get_image/<int:image_id>": {
@@ -3264,11 +3264,11 @@
   "type": "image/jpeg"
  },
  "dealer GET /get_unmapped_images": {
-  "body": "854dc6daf9",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 352,
+  "len": 34,
   "location": "",
-  "status": 200,
+  "status": 403,
   "type": "application/json"
  },
  "dealer GET /health": {
@@ -3304,11 +3304,11 @@
   "type": "text/html"
  },
  "dealer GET /mapping_stats": {
-  "body": "a05b2debdf",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 88,
+  "len": 34,
   "location": "",
-  "status": 200,
+  "status": 403,
   "type": "application/json"
  },
  "dealer GET /popup_image/<int:version>": {
@@ -3344,27 +3344,27 @@
   "type": "text/css"
  },
  "dealer GET /suggest_match/<int:image_id>": {
-  "body": "b12cc36665",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 46,
+  "len": 34,
   "location": "",
-  "status": 410,
+  "status": 403,
   "type": "application/json"
  },
  "dealer GET /train": {
-  "body": "eebc5d31db",
-  "cache": "",
-  "len": 78394,
+  "body": "9d21e23c8b",
+  "cache": "no-store",
+  "len": 34,
   "location": "",
-  "status": 200,
-  "type": "text/html"
+  "status": 403,
+  "type": "application/json"
  },
  "dealer GET /train_images": {
-  "body": "09ddb39e45",
+  "body": "9d21e23c8b",
   "cache": "no-store",
-  "len": 337,
+  "len": 34,
   "location": "",
-  "status": 200,
+  "status": 403,
   "type": "application/json"
  },
  "dealer POST /admin/accounts/change_password": {
