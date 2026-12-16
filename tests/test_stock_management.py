@@ -272,12 +272,86 @@ class OrderedTracker(StockMgmtBase):
         self.sql("UPDATE restock_orders SET status='received', received_at_utc='2026-01-05T05:00:00', qty_received=6 WHERE id=?", (old,))
         data = self.get("ordered")
         rows = data["open"]
-        self.assertEqual(rows[0]["id"], overdue)                     # overdue first
-        self.assertTrue(rows[0]["overdue"])
-        self.assertEqual(rows[0]["age_days"], 10)
-        self.assertEqual(rows[0]["ordered_on"], "2026-03-10")
+        self.assertEqual([r["ordered_on"] for r in rows], ["2026-03-19", "2026-03-18", "2026-03-10"])   # newest day first
+        self.assertEqual(rows[-1]["id"], overdue)
+        self.assertTrue(rows[-1]["overdue"])
+        self.assertEqual(rows[-1]["age_days"], 10)
         self.assertFalse(next(r for r in rows if r["id"] == fine)["overdue"])
         self.assertEqual([r["item_name"] for r in data["recent"]], ["CARB ITEM 001"])     # 30 days only
+        self.assertEqual(data["recent"][0]["ordered_on"], "2026-03-01")                  # each received order says when it was ordered
+        self.assertEqual(data["recent"][0]["received_on"], "2026-03-18")
+
+    def test_inside_one_day_the_late_orders_come_first_then_by_name(self):
+        fine = self.make_order("CARA ITEM 001", 4, "2026-03-18T05:00:00", "2026-04-01")
+        late = self.make_order("CARB ITEM 001", 4, "2026-03-18T06:00:00", "2026-03-15")
+        plain = self.make_order("CARA ITEM 002", 4, "2026-03-18T04:00:00")
+        self.assertEqual([r["id"] for r in self.get("ordered")["open"]], [late, fine, plain])
+
+    def differing_order(self, qty_ordered=10, qty_received=6, received="2026-03-18T05:00:00", ordered="2026-03-10T05:00:00"):
+        order = self.make_order("CARA ITEM 001", qty_ordered, ordered)
+        self.sql("UPDATE restock_orders SET status='received', received_at_utc=?, qty_received=? WHERE id=?", (received, qty_received, order))
+        return order
+
+    def test_a_different_delivery_stays_flagged_until_it_is_checked_and_old_ones_stay_listed(self):
+        recent = self.differing_order()
+        old = self.differing_order(8, 3, "2026-01-05T05:00:00", "2026-01-01T05:00:00")
+        full = self.differing_order(5, 5)
+        data = self.get("ordered")
+        by_id = {r["id"]: r for r in data["recent"]}
+        self.assertEqual(sorted(by_id), sorted([recent, old, full]))                  # the old one is still listed because it is short
+        self.assertEqual((by_id[recent]["differs"], by_id[recent]["checked"]), (True, False))
+        self.assertEqual((by_id[full]["differs"], by_id[full]["checked"]), (False, False))
+        self.assertEqual(data["unchecked"], 2)
+        self.assertEqual(self.post("/orders", {"action": "diff_ok", "id": old}).status_code, 200)       # "it is fine"
+        data = self.get("ordered")
+        self.assertEqual(data["unchecked"], 1)
+        self.assertEqual(sorted(r["id"] for r in data["recent"]), sorted([recent, full]))   # checked and over 30 days old: no longer listed
+        self.assertEqual(self.post("/orders", {"action": "diff_ok", "id": recent}).status_code, 200)
+        data = self.get("ordered")
+        self.assertEqual(data["unchecked"], 0)
+        self.assertEqual([r["id"] for r in data["recent"] if r["checked"]], [recent])      # still listed with its mark for 30 days
+
+    def test_a_checked_order_that_is_old_drops_off_the_list_but_a_flagged_one_does_not(self):
+        old = self.differing_order(8, 3, "2026-01-05T05:00:00", "2026-01-01T05:00:00")
+        self.assertEqual([r["id"] for r in self.get("ordered")["recent"]], [old])
+        self.post("/orders", {"action": "diff_ok", "id": old})
+        self.assertEqual(self.get("ordered")["recent"], [])
+
+    def test_a_checked_order_can_be_flagged_again_and_undo_takes_back_the_last_check(self):
+        order = self.differing_order()
+        self.post("/orders", {"action": "diff_ok", "id": order})
+        self.assertEqual(self.post("/orders", {"action": "diff_ok", "id": order, "fine": False}).status_code, 200)
+        self.assertEqual(self.get("ordered")["unchecked"], 1)
+        self.post("/orders", {"action": "diff_ok", "id": order})
+        self.assertEqual(self.get("ordered")["unchecked"], 0)
+        self.assertEqual(self.post("/orders", {"action": "undo"}).status_code, 200)
+        self.assertEqual(self.get("ordered")["unchecked"], 1)
+
+    def test_more_than_ordered_is_flagged_and_checked_like_a_short_one(self):
+        extra = self.differing_order(5, 8)
+        data = self.get("ordered")
+        self.assertEqual((data["recent"][0]["differs"], data["unchecked"]), (True, 1))
+        self.assertEqual(self.post("/orders", {"action": "diff_ok", "id": extra}).status_code, 200)
+        data = self.get("ordered")
+        self.assertEqual((data["recent"][0]["checked"], data["unchecked"]), (True, 0))
+        self.assertEqual(self.post("/orders", {"action": "reopen", "id": extra}).status_code, 200)       # "not arrived" works for it too
+
+    def test_only_a_received_order_that_differs_can_be_checked(self):
+        full = self.differing_order(5, 5)
+        open_order = self.make_order("CARA ITEM 002", 5)
+        self.assertEqual(self.post("/orders", {"action": "diff_ok", "id": full}).status_code, 409)
+        self.assertEqual(self.post("/orders", {"action": "diff_ok", "id": open_order}).status_code, 409)
+        self.assertEqual(self.post("/orders", {"action": "diff_ok", "id": 99999}).status_code, 404)
+        self.assertEqual(self.post("/orders", {"action": "diff_ok"}).status_code, 400)
+
+    def test_putting_a_checked_order_back_clears_the_check_and_undo_restores_it(self):
+        order = self.differing_order()
+        self.post("/orders", {"action": "diff_ok", "id": order})
+        self.assertEqual(self.post("/orders", {"action": "reopen", "id": order}).status_code, 200)
+        self.assertEqual(self.rows("SELECT status, diff_ok_at_utc FROM restock_orders WHERE id=?", (order,)), [("ordered", None)])
+        self.post("/orders", {"action": "undo"})
+        self.assertEqual(self.get("ordered")["unchecked"], 0)
+        self.assertEqual(self.get("ordered")["recent"][0]["checked"], True)
 
     def test_mark_received_cancel_edit_date(self):
         a, b, c = (self.make_order(f"CARA ITEM 00{i}", 5, expected="2026-03-25") for i in (1, 2, 3))
@@ -411,9 +485,17 @@ class ExcelExport(StockMgmtBase):
         self.assertIn("orders-2026-03-20.xlsx", response.headers["Content-Disposition"])
         self.assertEqual(book.sheetnames, ["Open orders", "Received (30 days)"])
         rows = [[c.value for c in row] for row in book["Open orders"].iter_rows(min_row=4, max_row=5)]
-        self.assertEqual(rows[0][:6], ["CARA ITEM 001", 12, "2026-03-10", "2026-03-15", 10, "Yes"])       # overdue first
-        self.assertEqual(rows[1][:6], ["CARA ITEM 002", 4, "2026-03-18", "2026-04-02", 2, None])
-        self.assertEqual([c.value for c in book["Received (30 days)"][2]], ["CARB ITEM 001", 6, 5, "2026-03-18"])
+        self.assertEqual(rows[0][:6], ["CARA ITEM 002", 4, "2026-03-18", "2026-04-02", 2, None])         # newest order day first
+        self.assertEqual(rows[1][:6], ["CARA ITEM 001", 12, "2026-03-10", "2026-03-15", 10, "Yes"])
+        self.assertEqual([c.value for c in book["Received (30 days)"][2]], ["CARB ITEM 001", 6, 5, "2026-03-18", "2026-03-01", "Short"])
+
+    def test_the_received_sheet_marks_short_and_more(self):
+        for name, ordered, got in (("CARA ITEM 001", 10, 6), ("CARA ITEM 002", 5, 8), ("CARA ITEM 003", 4, 4)):
+            self.sql("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc, status, received_at_utc, qty_received) "
+                     "VALUES (?, ?, ?, '2026-03-10T05:00:00', 'received', '2026-03-18T05:00:00', ?)", (name, name, ordered, got))
+        _response, book = self.workbook("ordered")
+        notes = sorted(row[5].value or "" for row in book["Received (30 days)"].iter_rows(min_row=2))
+        self.assertEqual(notes, ["", "More", "Short"])
 
     def test_unknown_export_is_refused_and_dealers_are_denied(self):
         self.assertEqual(self.admin.get(BASE + "/export", query_string={"what": "everything"}).status_code, 400)

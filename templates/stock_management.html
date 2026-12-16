@@ -870,19 +870,29 @@
                 el("button", { type: "button", class: "secondary", text: "Undo", disabled: !data.can_undo, title: "Undo your last order action", onclick: undo })]),
             importControls()];
         if (!data.open.length) { parts.push(emptyState("No open orders", "Orders you mark as ordered will appear here.")); }
-        var openBox = el("div", { class: "bin" });
+        var openBox = null, openDay = null;
         data.open.forEach(function (order) {
+            if (order.ordered_on !== openDay) {       // the list comes newest day first: a new heading for each day
+                openDay = order.ordered_on;
+                var sameDay = data.open.filter(function (o) { return o.ordered_on === openDay; });
+                var lateCount = sameDay.filter(function (o) { return o.overdue; }).length;
+                var ago = order.age_days === 0 ? "today" : order.age_days + (order.age_days === 1 ? " day ago" : " days ago");
+                parts.push(el("div", { class: "heading", title: "The orders you placed on " + when(openDay) }, ["Ordered " + when(openDay),
+                    el("small", { text: ago + " \u00b7 " + sameDay.length + (sameDay.length === 1 ? " order" : " orders") + (lateCount ? " \u00b7 " + lateCount + " late" : "") })]));
+                openBox = el("div", { class: "bin" });
+                parts.push(openBox);
+            }
             var date = el("input", { type: "date", min: "2020-01-01", value: order.expected_date || "", "aria-label": "Expected date", title: "When you expect this to arrive" });
             var received = stepper(order.qty_ordered, "Quantity received", "How many actually arrived");
             var act = async function (body, done) {
                 var result = await send("/orders", body);
                 if (result.ok) { say(done); load(); } else { say(result.data.error || "Could not save.", true); }
             };
-            var age = order.age_days === 0 ? "today" : order.age_days + (order.age_days === 1 ? " day ago" : " days ago");
-            var line = [el("span", { title: "Placed on " + when(order.ordered_on), text: "ordered " + age })];
-            if (order.expected_date) { line.push(" \u00b7 ", el("span", { class: order.overdue ? "status bad" : "", text: (order.overdue ? "late, expected " : "expected ") + whenShort(order.expected_date) })); }
-            if (order.linked === false) { line.push(" \u00b7 ", el("span", { class: "status", title: "The website does not know a design with this name, so it cannot see it arrive", text: "mark received yourself" })); }
-            if (order.note) { line.push(" \u00b7 " + order.note); }
+            var line = [];
+            var joinLine = function (piece) { if (line.length) { line.push(" \u00b7 "); } line.push(piece); };
+            if (order.expected_date) { joinLine(el("span", { class: order.overdue ? "status bad" : "", text: (order.overdue ? "late, expected " : "expected ") + whenShort(order.expected_date) })); }
+            if (order.linked === false) { joinLine(el("span", { class: "status", title: "The website does not know a design with this name, so it cannot see it arrive", text: "mark received yourself" })); }
+            if (order.note) { joinLine(order.note); }
             var extra = el("div", { class: "rowmore" });
             openBox.appendChild(el("div", { class: "row" }, [
                 el("div", { class: "name", text: order.item_name + " \u00d7 " + order.qty_ordered }), el("div", { class: "headline" }, line),
@@ -896,31 +906,61 @@
                 el("div", { class: "actions" }, [el("label", { class: "inline", title: date.title }, ["Expected", date]), el("button", { type: "button", class: "secondary", text: "Save date", title: "Save the expected date", onclick: function () {
                     act({ action: "expected", id: order.id, expected_date: date.value || null }, "Date saved."); } })])]);
         });
-        if (data.open.length) { parts.push(openBox); }
         var more = moreButton(data, function () { ui.ordered.page += 1; load(); });
         if (more) { parts.push(more); }
-        parts.push(el("div", { class: "heading" }, ["Received in the last 30 days"]));
+        parts.push(el("div", { class: "heading" }, ["Received", el("small", { text: "last 30 days" })]));
+        if (data.unchecked) {
+            parts.push(el("div", { class: "quietnote warn", id: "checkNote", role: "status", text: data.unchecked + (data.unchecked === 1 ? " delivery differs" : " deliveries differ") +
+                " from the order. If you changed the number when ordering, tap \u201cIt is fine\u201d." }));
+        }
         if (!data.recent.length) { parts.push(el("div", { class: "meta", text: "Nothing received yet." })); }
-        var recentBox = el("div", { class: "bin" });
-        data.recent.forEach(function (order) {
-            var missing = order.qty_ordered - order.qty_received;
-            var put = async function (action, done) {
-                var result = await send("/orders", { action: action, id: order.id });
+        var recentBox = null, receivedDay = null;
+        var toCheck = function (o) { return o.differs && !o.checked; };
+        data.recent.slice().sort(function (a, b) {
+            var dayA = a.received_on || "", dayB = b.received_on || "";
+            return dayA === dayB ? (toCheck(b) ? 1 : 0) - (toCheck(a) ? 1 : 0) : (dayA < dayB ? 1 : -1);   // newest date first; on the same date the ones to check first
+        }).forEach(function (order) {
+            if (order.received_on !== receivedDay) {      // a heading for each date they came in
+                receivedDay = order.received_on;
+                var sameDay = data.recent.filter(function (o) { return o.received_on === receivedDay; });
+                var checkCount = sameDay.filter(toCheck).length;
+                parts.push(el("div", { class: "heading", title: "What arrived on " + when(receivedDay) }, ["Received " + when(receivedDay),
+                    el("small", { text: sameDay.length + (sameDay.length === 1 ? " order" : " orders") + (checkCount ? " \u00b7 " + checkCount + " to check" : "") })]));
+                recentBox = el("div", { class: "bin" });
+                parts.push(recentBox);
+            }
+            var diff = order.qty_received - order.qty_ordered;       // below 0: fewer came, above 0: more came
+            var put = async function (body, done) {
+                var result = await send("/orders", Object.assign({ id: order.id }, body));
                 if (result.ok) { await load(); say(done); } else { say(result.data.error || "Could not change it.", true); }
             };
-            var line = ["received " + whenShort(order.received_on) + ": " + order.qty_received + " of " + order.qty_ordered];
-            if (missing > 0) { line = [el("span", { class: "status", title: "The stock went up by less than you ordered", text: "only " + order.qty_received + " of " + order.qty_ordered + " came" }), " \u00b7 " + whenShort(order.received_on)]; }
-            var extra = el("div", { class: "rowmore" }, [el("div", { class: "actions", style: "margin-top:0" }, [
-                el("button", { type: "button", class: "secondary", text: "Not arrived", title: "It was not a delivery (for example a customer's return): put the whole order back as open", onclick: function () {
-                    if (window.confirm("Put the order for " + order.item_name + " back as not arrived?")) { put("reopen", "The order is open again."); } } })])]);
+            var count = order.differs ? order.qty_received + " of " + order.qty_ordered + " came" : order.qty_received + " came";
+            var line = [];
+            if (toCheck(order)) { line.push(el("span", { class: "status bad", title: diff < 0 ? "The stock went up by less than the number ordered" : "The stock went up by more than the number ordered", text: count })); }
+            else if (order.differs) { line.push(el("span", { class: "status", title: "You checked this: the different number is not a problem", text: count + " \u2713" })); }
+            else { line.push(count); }
+            if (order.ordered_on) { line.push(" \u00b7 ", el("span", { title: "The date this order was placed", text: "ordered " + whenShort(order.ordered_on) })); }
+            var extraButtons = [];
+            if (diff < 0) {
+                extraButtons.push(el("button", { type: "button", class: "secondary", text: "Wait for " + -diff + " more", title: "Opens an order again for the pieces still missing", onclick: function () { put({ action: "rest" }, "Still waiting for " + -diff + "."); } }));
+            }
+            if (order.checked) {
+                extraButtons.push(el("button", { type: "button", class: "secondary", text: "Flag it again", title: "Treat the different number as a problem again", onclick: function () { put({ action: "diff_ok", fine: false }, "It is flagged again."); } }));
+            }
+            extraButtons.push(el("button", { type: "button", class: "secondary", text: "Not arrived", title: "It was not a delivery (for example a customer's return): put the whole order back as open", onclick: function () {
+                if (window.confirm("Put the order for " + order.item_name + " back as not arrived?")) { put({ action: "reopen" }, "The order is open again."); } } }));
+            var extra = el("div", { class: "rowmore" }, [el("div", { class: "actions", style: "margin-top:0" }, extraButtons)]);
+            var side = [];
+            if (toCheck(order)) {
+                side.push(el("button", { type: "button", class: "soft", text: "It is fine", title: "Not a mistake: for example you changed the number when you ordered. It stops being flagged", onclick: function () {
+                    put({ action: "diff_ok", fine: true }, "Noted. It will not be flagged."); } }));
+            }
+            side.push(moreToggle(extra, order.item_name, "More: wait for the rest, or it did not really arrive"));
             recentBox.appendChild(el("div", { class: "row" }, [
-                el("div", { class: "name", text: order.item_name }), el("div", { class: "headline" }, line),
-                el("div", { class: "side" }, [missing > 0 ? el("button", { type: "button", class: "soft", text: "Wait for " + missing, title: "Opens an order again for the pieces still missing", onclick: function () { put("rest", "Still waiting for " + missing + "."); } }) : null,
-                    moreToggle(extra, order.item_name, "More: it did not really arrive")])]));
+                el("div", { class: "name", text: order.item_name }), el("div", { class: "headline" }, line), el("div", { class: "side" }, side)]));
             recentBox.appendChild(extra);
         });
-        if (data.recent.length) { parts.push(recentBox); }
-        parts.push(note("How orders are followed", "This is a reminder list, not accounting. When the stock of an ordered item goes up, its order is marked received by itself, using the actual increase. That can be only part of an order, or not a delivery at all (a customer bringing one back), so check the list below: you can keep waiting for the rest, or say it has not arrived. Change the expected date any time; Undo takes back your last action."));
+        parts.push(note("How orders are followed", "This is a reminder list, not accounting. When the stock of an ordered item goes up, its order is marked received by itself, using the actual increase. If that is not the number you ordered (fewer or more, or not a delivery at all, such as a customer bringing one back), it stays flagged until you tap \u201cIt is fine\u201d. The \u22ef menu lets you keep waiting for the rest, or say it has not arrived. Undo takes back your last action."));
         panel.replaceChildren.apply(panel, parts);
     }
 

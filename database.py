@@ -741,6 +741,10 @@ def _ensure_stock_mgmt_schema(conn):
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_restock_orders_item_status ON restock_orders (item_key, status)")
+    # A delivery that differs from the number ordered (short or more) is flagged until the owner says it is not a problem
+    # (the number on the site is often changed on the spot while ordering). This is when they said so; empty = still flagged.
+    if "diff_ok_at_utc" not in {row[1] for row in conn.execute("PRAGMA table_info(restock_orders)")}:
+        conn.execute("ALTER TABLE restock_orders ADD COLUMN diff_ok_at_utc TEXT")
 
 
 def _ensure_sales_schema(conn):

@@ -7149,6 +7149,9 @@ def _stock_tab_order(conn):
             "tracking": _stock_tracking_info(conn), "can_undo": _stock_last_action(conn) is not None}
 
 
+STOCK_RECEIVED_LIST_LIMIT = 300      # received orders listed: the last 30 days, and any older ones still flagged
+
+
 def _stock_tab_ordered(conn, page):
     today = _today_ist_date()
     rows = []
@@ -7158,22 +7161,31 @@ def _stock_tab_ordered(conn, page):
         moment = _parse_utc(ordered_at)
         ordered_on = _ist_date(moment) if moment else today
         overdue = bool(expected) and expected < today.isoformat()
-        rows.append(((0 if overdue else 1, expected or "9999-12-31", ordered_at or "", order_id), {
+        rows.append(((0 if overdue else 1, (name or "").casefold(), order_id), {
             "id": order_id, "item_key": key, "item_name": name, "qty_ordered": qty, "ordered_on": ordered_on.isoformat(),
             "age_days": max(0, (today - ordered_on).days), "expected_date": expected, "overdue": overdue, "note": note or ""}))
-    rows.sort(key=lambda r: r[0])
+    rows.sort(key=lambda r: r[0])                                  # inside a day: late ones first, then by name
+    rows.sort(key=lambda r: r[1]["ordered_on"], reverse=True)      # the days themselves: newest first (the sort is stable)
     cutoff = (_stock_now_utc() - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
-    recent = [{"id": r[0], "item_name": r[1], "qty_ordered": r[2], "qty_received": r[3],
-               "received_on": _ist_date(_parse_utc(r[4])).isoformat() if _parse_utc(r[4]) else None}
-              for r in conn.execute(
-                  "SELECT id, item_name, qty_ordered, qty_received, received_at_utc FROM restock_orders "
-                  "WHERE status = 'received' AND received_at_utc >= ? ORDER BY received_at_utc DESC, id DESC LIMIT ?",
-                  (cutoff, STOCK_MGMT_PAGE_SIZE))]
+    # Received in the last 30 days, plus any older order that came different (short or more) and has not been checked yet.
+    recent = []
+    for r in conn.execute(
+            "SELECT id, item_name, qty_ordered, qty_received, received_at_utc, ordered_at_utc, diff_ok_at_utc FROM restock_orders "
+            "WHERE status = 'received' AND (received_at_utc >= ? OR (diff_ok_at_utc IS NULL AND qty_received <> qty_ordered)) "
+            "ORDER BY received_at_utc DESC, id DESC LIMIT ?", (cutoff, STOCK_RECEIVED_LIST_LIMIT)):
+        received_moment, ordered_moment = _parse_utc(r[4]), _parse_utc(r[5])
+        differs = r[3] is not None and r[3] != r[2]
+        recent.append({"id": r[0], "item_name": r[1], "qty_ordered": r[2], "qty_received": r[3],
+                       "received_on": _ist_date(received_moment).isoformat() if received_moment else None,
+                       "ordered_on": _ist_date(ordered_moment).isoformat() if ordered_moment else None,
+                       "differs": differs, "checked": differs and r[6] is not None})
+    unchecked = conn.execute(
+        "SELECT COUNT(*) FROM restock_orders WHERE status = 'received' AND diff_ok_at_utc IS NULL AND qty_received <> qty_ordered").fetchone()[0]
     payload = _stock_page([r[1] for r in rows], page)
     for order in payload["rows"]:                                  # an unknown name is never marked received by itself
         order["linked"] = _stock_item_is_known(conn, order["item_key"])
-    payload.update(tab="ordered", open=payload.pop("rows"), recent=recent, tracking=_stock_tracking_info(conn),
-                   can_undo=_stock_last_action(conn) is not None)
+    payload.update(tab="ordered", open=payload.pop("rows"), recent=recent, unchecked=unchecked,
+                   tracking=_stock_tracking_info(conn), can_undo=_stock_last_action(conn) is not None)
     return payload
 
 
@@ -7404,12 +7416,14 @@ def _stock_export_workbook(conn, what):
             break
         page += 1
     received = wb.create_sheet("Received (30 days)")
-    _xl_header(received, 1, ("Item", "Quantity ordered", "Quantity received", "Received on"), (56, 17, 18, 14))
+    _xl_header(received, 1, ("Item", "Quantity ordered", "Quantity received", "Received on", "Ordered on", "Differs from the order"), (56, 17, 18, 14, 14, 30))
     for index, order in enumerate(data["recent"], start=2):
         _xl_set(received, index, 1, order["item_name"])
         _xl_set(received, index, 2, order["qty_ordered"], number=True)
         _xl_set(received, index, 3, order["qty_received"], number=True)
         _xl_set(received, index, 4, order["received_on"] or "")
+        _xl_set(received, index, 5, order["ordered_on"] or "")
+        _xl_set(received, index, 6, (("Short" if order["qty_received"] < order["qty_ordered"] else "More") + (", checked: not a problem" if order["checked"] else "")) if order["differs"] else "")
     return wb, "orders-" + today.isoformat()
 
 
@@ -7673,8 +7687,10 @@ def _stock_undo(conn):
         conn.executemany("DELETE FROM restock_orders WHERE id = ? AND status = 'ordered'",     # received since: left alone
                          [(order_id,) for order_id in action.get("order_ids", [])])
     elif kind == "reopen":
-        conn.execute("UPDATE restock_orders SET status = 'received', received_at_utc = ?, qty_received = ? WHERE id = ? AND status = 'ordered'",
-                     (action.get("received_at"), action.get("qty_received"), action["id"]))
+        conn.execute("UPDATE restock_orders SET status = 'received', received_at_utc = ?, qty_received = ?, diff_ok_at_utc = ? WHERE id = ? AND status = 'ordered'",
+                     (action.get("received_at"), action.get("qty_received"), action.get("checked"), action["id"]))
+    elif kind == "diff_ok":
+        conn.execute("UPDATE restock_orders SET diff_ok_at_utc = ? WHERE id = ? AND status = 'received'", (action.get("prev"), action["id"]))
     elif kind == "rest":
         if conn.execute("DELETE FROM restock_orders WHERE id = ? AND status = 'ordered'", (action["new_id"],)).rowcount:
             conn.execute("UPDATE restock_orders SET qty_ordered = ? WHERE id = ?", (action["qty_ordered"], action["id"]))
@@ -7684,6 +7700,24 @@ def _stock_undo(conn):
         conn.execute("UPDATE restock_orders SET expected_date = ? WHERE id = ?", (action.get("prev"), action["id"]))
     _stock_set_last_action(conn, None)
     return {"undone": kind}
+
+
+def _stock_diff_check(conn, order_id, fine):
+    """For an order shown as received whose quantity differs from the order (fewer or more came). The number on the site is
+    often changed on the spot while ordering, so a difference is flagged until the owner says it is not a problem.
+    fine=False flags it again."""
+    row = conn.execute("SELECT status, qty_ordered, qty_received, diff_ok_at_utc FROM restock_orders WHERE id = ?", (order_id,)).fetchone()
+    if row is None:
+        raise _StockMgmtError("That order was not found", 404)
+    status, qty_ordered, qty_received, previous = tuple(row)
+    if status != "received":
+        raise _StockMgmtError("Only an order shown as received can be checked", 409)
+    if qty_received is None or qty_received == qty_ordered:
+        raise _StockMgmtError("That order came exactly as ordered", 409)
+    conn.execute("UPDATE restock_orders SET diff_ok_at_utc = ? WHERE id = ?",
+                 (_stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S") if fine else None, order_id))
+    _stock_set_last_action(conn, {"type": "diff_ok", "id": order_id, "prev": previous})
+    return {"checked": bool(fine)}
 
 
 def _stock_reopen_order(conn, order_id, only_rest):
@@ -7707,22 +7741,23 @@ def _stock_reopen_order(conn, order_id, only_rest):
         conn.execute("UPDATE restock_orders SET qty_ordered = ? WHERE id = ?", (qty_received, order_id))
         _stock_set_last_action(conn, {"type": "rest", "id": order_id, "new_id": new_id, "qty_ordered": qty_ordered})
         return {"waiting_for": missing}
-    conn.execute("UPDATE restock_orders SET status = 'ordered', received_at_utc = NULL, qty_received = NULL WHERE id = ?", (order_id,))
-    _stock_set_last_action(conn, {"type": "reopen", "id": order_id, "received_at": received_at, "qty_received": qty_received})
+    checked = conn.execute("SELECT diff_ok_at_utc FROM restock_orders WHERE id = ?", (order_id,)).fetchone()[0]
+    conn.execute("UPDATE restock_orders SET status = 'ordered', received_at_utc = NULL, qty_received = NULL, diff_ok_at_utc = NULL WHERE id = ?", (order_id,))
+    _stock_set_last_action(conn, {"type": "reopen", "id": order_id, "received_at": received_at, "qty_received": qty_received, "checked": checked})
     return {"waiting_for": qty_ordered}
 
 
 @app.route("/admin/stock_mgmt/orders", methods=["POST"])
 @admin_required
 def stock_mgmt_orders():
-    """Orders. {"action": "place"|"receive"|"cancel"|"expected"|"reopen"|"rest"|"undo", ...}"""
+    """Orders. {"action": "place"|"receive"|"cancel"|"expected"|"reopen"|"rest"|"diff_ok"|"undo", ...}"""
     try:
         body = _stock_mgmt_json_body()
         action = body.get("action")
-        if action not in ("place", "receive", "cancel", "expected", "reopen", "rest", "undo"):
+        if action not in ("place", "receive", "cancel", "expected", "reopen", "rest", "diff_ok", "undo"):
             raise _StockMgmtError("Unknown action")
         order_id = qty_received = expected = None
-        if action in ("receive", "cancel", "expected", "reopen", "rest"):
+        if action in ("receive", "cancel", "expected", "reopen", "rest", "diff_ok"):
             order_id = _stock_whole(body.get("id"), 1, 2 ** 31)
             if order_id is None:
                 raise _StockMgmtError("Order number is missing")
@@ -7739,6 +7774,8 @@ def stock_mgmt_orders():
                 result = _stock_undo(conn)
             elif action in ("reopen", "rest"):
                 result = _stock_reopen_order(conn, order_id, action == "rest")
+            elif action == "diff_ok":
+                result = _stock_diff_check(conn, order_id, body.get("fine") is not False)
             else:
                 _id, status, qty_ordered, previous_expected = _stock_order_row(conn, order_id)
                 if status != "ordered":
