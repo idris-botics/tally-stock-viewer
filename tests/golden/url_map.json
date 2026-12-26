@@ -55,6 +55,7 @@
   "/admin/system/find_duplicate_images|GET|system_find_duplicate_images",
   "/admin/system/logs|GET|system_logs",
   "/admin/system/pull_and_restart|POST|system_pull_and_restart",
+  "/admin/system/request_feeder_refresh|POST|system_request_feeder_refresh",
   "/admin/system/resource_usage|GET|system_resource_usage",
   "/admin/system/restart_app_only|POST|system_restart_app_only",
   "/admin/system/share_cache_files|GET|system_share_cache_files",

@@ -2565,6 +2565,22 @@ def _saved_car_count():
         return 0
 
 
+def saved_master_counts():
+    """(cars, stock items) in the data the feeder just saved, for the report to the website's System page."""
+    try:
+        with open(ITEM_STOCK_CACHE_JSON, "r", encoding="utf-8") as handle:
+            items = json.load(handle)
+        item_count = len(items) if isinstance(items, list) else 0
+    except Exception:
+        item_count = 0
+    return _saved_car_count(), item_count
+
+
+def feeder_refresh_header():
+    """Replaced by feeder.py: the text for the X-Feeder-Refresh header, "" when there is nothing to report."""
+    return ""
+
+
 def _saved_hierarchy_size():
     """Parents plus items in the last good hierarchy (data/main_hierarchy.json); 0 when there is none."""
     try:
@@ -2913,6 +2929,12 @@ def _push_data_to_cloud():
         report = shop_status.header_value(BASE_DIR) if os.environ.get("FEEDER_MODE") == "1" else ""
         if report:
             headers[shop_status.HEADER] = report
+        try:
+            refresh_result = feeder_refresh_header()      # the result of a reload asked for on the System page; "" for anything but the feeder
+        except Exception:
+            refresh_result = ""
+        if refresh_result:
+            headers[FEEDER_REFRESH_HEADER] = refresh_result
         response = requests.post(
             cloud_url,
             json=payload,
@@ -6266,6 +6288,145 @@ def _stock_push_warning_lines():
         return []
 
 
+# The System page's "ask the shop to reload from Tally" button. The site cannot reach Tally (it runs on Render), so the button only
+# leaves a note here; the shop's feeder finds it in the answer to its next stock push ("refresh_requested": id), reloads, and sends the
+# result back in the X-Feeder-Refresh header of a later push. One small JSON text in capture_meta, never a payload or an item name:
+#   feeder_refresh {"id", "state": requested|picked_up|done|failed, "requested_utc", "by", "picked_up_utc", "offered_utc", "finished_utc",
+#                   "cars", "items", "reason"}
+# An old feeder never reads the field and never sends the header: the note just stays "requested" and the page says nobody answered.
+FEEDER_REFRESH_KEY = "feeder_refresh"
+FEEDER_REFRESH_HEADER = "X-Feeder-Refresh"
+FEEDER_REFRESH_NO_ANSWER_MINUTES = 10       # nobody picked it up for longer than this: the page asks if the shop PC is on
+FEEDER_REFRESH_REOFFER_MINUTES = 30         # picked up but no result for this long: the answer was probably lost, offer it again
+FEEDER_REFRESH_EXPIRES_HOURS = 12           # a request nobody finished stops blocking a new one after this
+FEEDER_REFRESH_REPORT_MAX = 1000            # characters of the header we are willing to read
+FEEDER_REFRESH_REASON_MAX = 120
+
+
+def _feeder_refresh_record(conn):
+    record = _json_dict(_capture_meta_get(conn, FEEDER_REFRESH_KEY))
+    if record and isinstance(record.get("id"), int) and not isinstance(record.get("id"), bool) and record.get("state") in (
+            "requested", "picked_up", "done", "failed"):
+        return record
+    return None
+
+
+def _feeder_refresh_open(record, now):
+    """True while a request is still waiting for the shop (so a second press must not queue another)."""
+    requested = _parse_utc(record.get("requested_utc")) if record else None
+    return bool(record and record["state"] in ("requested", "picked_up") and requested
+                and (now - requested).total_seconds() < FEEDER_REFRESH_EXPIRES_HOURS * 3600)
+
+
+def _feeder_refresh_status(record, now):
+    """What the System page says: {"state", "text", "can_request"}. States: none, requested, no_answer, picked_up, done, failed, expired."""
+    if not record:
+        return {"state": "none", "text": "", "can_request": True}
+
+    def ist_text(text):
+        moment = _parse_utc(text)
+        return (moment + IST_OFFSET).strftime("%Y-%m-%d %H:%M") if moment else "an unknown time"
+    asked = f"Requested at {ist_text(record.get('requested_utc'))}."
+    state = record["state"]
+    if state == "done":
+        return {"state": "done", "can_request": True, "text": "Done at {}: {:,} cars, {:,} items".format(
+            ist_text(record.get("finished_utc")), record.get("cars") or 0, record.get("items") or 0)}
+    if state == "failed":
+        return {"state": "failed", "can_request": True, "text": "Failed at {}: {}".format(
+            ist_text(record.get("finished_utc")), record.get("reason") or "no reason given")}
+    if not _feeder_refresh_open(record, now):
+        return {"state": "expired", "can_request": True, "text": f"{asked} No answer came back; you can ask again."}
+    if state == "requested":
+        requested = _parse_utc(record.get("requested_utc"))
+        if (now - requested).total_seconds() > FEEDER_REFRESH_NO_ANSWER_MINUTES * 60:
+            return {"state": "no_answer", "can_request": False,
+                    "text": f"{asked} The shop PC has not answered (is it on and is the feeder running?)"}
+        return {"state": "requested", "can_request": False, "text": asked}
+    picked = _parse_utc(record.get("picked_up_utc"))
+    if picked and (now - picked).total_seconds() > FEEDER_REFRESH_REOFFER_MINUTES * 60:
+        return {"state": "picked_up", "can_request": False,
+                "text": f"{asked} The shop picked it up at {ist_text(record.get('picked_up_utc'))}, but has not reported back yet."}
+    return {"state": "picked_up", "can_request": False, "text": f"{asked} The shop picked it up at {ist_text(record.get('picked_up_utc'))}."}
+
+
+def _feeder_refresh_ask(by):
+    """The button. Returns (queued, status). A second press while one is waiting does not queue another."""
+    now = _stock_now_utc()
+    with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record = _feeder_refresh_record(conn)
+        if _feeder_refresh_open(record, now):
+            return False, _feeder_refresh_status(record, now)
+        record = {"id": (record["id"] + 1) if record else 1, "state": "requested",
+                  "requested_utc": now.strftime("%Y-%m-%dT%H:%M:%S"), "by": str(by or "admin")[:60]}
+        _capture_meta_set(conn, FEEDER_REFRESH_KEY, json.dumps(record))
+    return True, _feeder_refresh_status(record, now)
+
+
+def _feeder_refresh_take_report(header_text):
+    """The shop's result for the request it picked up (header X-Feeder-Refresh, JSON). Only a well-formed report for the request that is
+    waiting changes anything. Called after a valid token on every push, accepted or refused. Never raises."""
+    try:
+        if not header_text or len(header_text) > FEEDER_REFRESH_REPORT_MAX:
+            return
+        try:
+            report = json.loads(header_text)
+        except ValueError:
+            return
+        if not isinstance(report, dict):
+            return
+
+        def count(value):
+            return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10 ** 9 else None
+        now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
+        with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            record = _feeder_refresh_record(conn)
+            report_id = report.get("id")
+            if (not record or record["state"] not in ("requested", "picked_up") or isinstance(report_id, bool)
+                    or report_id != record["id"]):
+                return
+            if report.get("state") == "done":
+                cars, items = count(report.get("cars")), count(report.get("items"))
+                if cars is None or items is None:
+                    return
+                record.update(state="done", cars=cars, items=items)
+            elif report.get("state") == "failed" and isinstance(report.get("reason"), str):
+                reason = "".join(ch for ch in report["reason"] if ch.isprintable()).strip()[:FEEDER_REFRESH_REASON_MAX]
+                record.update(state="failed", reason=reason or "no reason given")
+            else:
+                return
+            record.setdefault("picked_up_utc", now_text)
+            record["finished_utc"] = now_text
+            _capture_meta_set(conn, FEEDER_REFRESH_KEY, json.dumps(record))
+    except Exception:
+        logger.warning("Could not store the shop's refresh result")
+
+
+def _feeder_refresh_offer():
+    """The request id to put in the answer to the shop's push, or None. A new request is offered once (and marked picked up); one the
+    shop took but never reported on is offered again after 30 minutes. Never raises."""
+    try:
+        now = _stock_now_utc()
+        with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            record = _feeder_refresh_record(conn)
+            if not _feeder_refresh_open(record, now):
+                return None
+            offered = _parse_utc(record.get("offered_utc"))
+            if record["state"] == "picked_up" and offered and (now - offered).total_seconds() <= FEEDER_REFRESH_REOFFER_MINUTES * 60:
+                return None
+            now_text = now.strftime("%Y-%m-%dT%H:%M:%S")
+            record["state"] = "picked_up"
+            record.setdefault("picked_up_utc", now_text)
+            record["offered_utc"] = now_text
+            _capture_meta_set(conn, FEEDER_REFRESH_KEY, json.dumps(record))
+            return record["id"]
+    except Exception:
+        logger.warning("Could not look at the refresh request for the shop")
+        return None
+
+
 def _validate_intake_payload(payload):
     """Checks a pushed payload and returns (clean, error). `clean` holds the three lists with every quantity a
     plain int (Tally data passes through JSON, so 3.0 is accepted as 3); `error` is a short sentence that names
@@ -8461,6 +8622,8 @@ def intake_sync_data():
     if not provided_token or not hmac.compare_digest(provided_token, expected_token):
         return jsonify({"error": "Invalid or missing intake token."}), 403
 
+    _feeder_refresh_take_report(request.headers.get(FEEDER_REFRESH_HEADER))      # the shop's result for a refresh asked from the System page
+
     def refused_400(message):
         _stock_push_note("refused", 400, message)
         return jsonify({"error": message}), 400
@@ -8491,7 +8654,11 @@ def intake_sync_data():
         logger.warning("Cloud intake: push refused (%s); pushed %d cars, %d hierarchy rows, %d stock rows; serving %d cars",
                        error, len(car_master), len(main_hierarchy), len(item_stock), len(CAR_GROUPS))
         _stock_push_note("refused", 422, error)
-        return jsonify({"error": error, "refused": True}), 422
+        answer = {"error": error, "refused": True}
+        asked = _feeder_refresh_offer()
+        if asked is not None:
+            answer["refresh_requested"] = asked
+        return jsonify(answer), 422
     car_master, main_hierarchy, item_stock = clean["car_master"], clean["main_hierarchy"], clean["item_stock"]
 
     global _feeder_hold, _feeder_dirty
@@ -8551,12 +8718,16 @@ def intake_sync_data():
         "Cloud intake: received and applied pushed data (%d cars, %d hierarchy rows, %d stock rows)",
         len(car_master), len(main_hierarchy), len(item_stock),
     )
-    return jsonify({
+    answer = {
         "ok": True,
         "car_count": len(car_master),
         "hierarchy_rows": len(main_hierarchy),
         "stock_rows": len(item_stock),
-    })
+    }
+    asked = _feeder_refresh_offer()
+    if asked is not None:
+        answer["refresh_requested"] = asked          # a refresh asked for on the System page; only present while one is waiting
+    return jsonify(answer)
 
 
 @app.route("/reload", methods=["POST"])
@@ -9171,6 +9342,7 @@ def system_feeder_status():
     """Cloud-mode-only: when this instance last received a successful push
     from the feeder machine at /admin/intake/sync_data. See FEEDER_LAST_SEEN_AT."""
     stock_warnings = _stock_push_warning_lines()
+    refresh = _feeder_refresh_page_status()
     if FEEDER_LAST_SEEN_AT is None:
         return jsonify({
             "configured": bool(Config.INTAKE_SYNC_TOKEN),
@@ -9179,6 +9351,7 @@ def system_feeder_status():
             "seconds_ago": None,
             "stale": None,
             "stock_warnings": stock_warnings,
+            "refresh": refresh,
         })
 
     seconds_ago = (datetime.now() - FEEDER_LAST_SEEN_AT).total_seconds()
@@ -9189,7 +9362,33 @@ def system_feeder_status():
         "seconds_ago": round(seconds_ago, 1),
         "stale": seconds_ago > FEEDER_STALE_WARNING_SECONDS,
         "stock_warnings": stock_warnings,
+        "refresh": refresh,
     })
+
+
+def _feeder_refresh_page_status():
+    try:
+        with db.get_connection() as conn:
+            return _feeder_refresh_status(_feeder_refresh_record(conn), _stock_now_utc())
+    except Exception:
+        return {"state": "none", "text": "", "can_request": True}
+
+
+@app.route("/admin/system/request_feeder_refresh", methods=["POST"])
+@admin_required
+@system_device_required
+def system_request_feeder_refresh():
+    """The System page button: ask the shop's feeder to reload everything from Tally. Only leaves a note; see FEEDER_REFRESH_KEY."""
+    if not Config.DISABLE_TALLY_SCHEDULING:
+        return jsonify({"error": "This copy of the site reads Tally itself; use Full Refresh in the More menu."}), 400
+    try:
+        queued, status = _feeder_refresh_ask(session.get("username"))
+    except Exception:
+        logger.exception("Could not record the refresh request")
+        return jsonify({"error": "Could not record the request. See the server log."}), 500
+    if queued:
+        logger.info("System page: a reload from Tally was asked of the shop's feeder by %s", session.get("username") or "an admin")
+    return jsonify({"ok": True, "queued": queued, "refresh": status})
 
 
 AUTOSTART_REGISTRY_KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"

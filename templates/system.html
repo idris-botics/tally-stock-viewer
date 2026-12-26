@@ -399,7 +399,10 @@
         </table>
         <div class="actions" style="margin-top:12px;">
             <button class="secondary" onclick="loadFeederStatus()" title="Reload feeder heartbeat status">Refresh</button>
+            <button class="secondary" id="feederRefreshBtn" onclick="askFeederRefresh()"
+                    title="Ask the feeder on the shop PC to reload the car list, the item list and the stock from Tally now">Ask the shop to reload from Tally</button>
         </div>
+        <p id="feederRefreshStatus" class="muted" style="margin:8px 0 0"></p>
     </div>
     {% endif %}
 
@@ -1254,6 +1257,36 @@ async function refreshEnvironment() {
     }
 }
 
+// The button that asks the shop's feeder to reload from Tally. The page only leaves a note on the site; the feeder picks it up with its
+// next push (within a few minutes), reloads, and reports back; the line under the buttons says where things stand.
+let feederRefreshPoll = null;
+function showFeederRefresh(refresh) {
+    const line = document.getElementById("feederRefreshStatus");
+    const button = document.getElementById("feederRefreshBtn");
+    if (!line || !button || !refresh) return;
+    line.textContent = refresh.text || "";
+    button.disabled = !refresh.can_request;
+    const waiting = ["requested", "no_answer", "picked_up"].includes(refresh.state);
+    if (waiting && !feederRefreshPoll) {
+        feederRefreshPoll = setInterval(loadFeederStatus, 10000);
+    } else if (!waiting && feederRefreshPoll) {
+        clearInterval(feederRefreshPoll);
+        feederRefreshPoll = null;
+    }
+}
+
+async function askFeederRefresh() {
+    const button = document.getElementById("feederRefreshBtn");
+    button.disabled = true;
+    try {
+        const data = await fetchJson("/admin/system/request_feeder_refresh", { method: "POST" });
+        showFeederRefresh(data.refresh);
+    } catch (error) {
+        document.getElementById("feederRefreshStatus").textContent = error.message;
+        button.disabled = false;
+    }
+}
+
 async function loadFeederStatus() {
     if (!CLOUD_MODE) return;
     const badge = document.getElementById("feederBadge");
@@ -1261,6 +1294,7 @@ async function loadFeederStatus() {
     try {
         const data = await fetchJson("/admin/system/feeder_status");
         // the red line when the shop's stock updates are refused or have stopped arriving (stock_warnings: [] when all is well)
+        showFeederRefresh(data.refresh);
         const alertBox = document.getElementById("stockPushAlert");
         alertBox.replaceChildren(...(data.stock_warnings || []).map((line) => { const row = document.createElement("div"); row.textContent = line; return row; }));
         alertBox.style.display = (data.stock_warnings || []).length ? "block" : "none";

@@ -807,6 +807,14 @@
   "status": 403,
   "type": "application/json"
  },
+ "admin_locked POST /admin/system/request_feeder_refresh": {
+  "body": "d9f3b7324c",
+  "cache": "no-store",
+  "len": 18,
+  "location": "",
+  "status": 403,
+  "type": "application/json"
+ },
  "admin_locked POST /admin/system/restart_app_only": {
   "body": "d9f3b7324c",
   "cache": "no-store",
@@ -1032,9 +1040,9 @@
   "type": "application/json"
  },
  "admin_unlocked GET /admin/system": {
-  "body": "74cd2833d6",
+  "body": "1da6ac9a64",
   "cache": "",
-  "len": 53067,
+  "len": 54614,
   "location": "",
   "status": 200,
   "type": "text/html"
@@ -1104,9 +1112,9 @@
   "type": "application/json"
  },
  "admin_unlocked GET /admin/system/feeder_status": {
-  "body": "c0f29bf509",
+  "body": "04cfe91bae",
   "cache": "no-store",
-  "len": 136,
+  "len": 205,
   "location": "",
   "status": 200,
   "type": "application/json"
@@ -1747,6 +1755,14 @@
   "body": "eb81edcc71",
   "cache": "no-store",
   "len": 57,
+  "location": "",
+  "status": 200,
+  "type": "application/json"
+ },
+ "admin_unlocked POST /admin/system/request_feeder_refresh": {
+  "body": "80c6966120",
+  "cache": "no-store",
+  "len": 98,
   "location": "",
   "status": 200,
   "type": "application/json"
@@ -2695,6 +2711,14 @@
   "status": 401,
   "type": "application/json"
  },
+ "anonymous POST /admin/system/request_feeder_refresh": {
+  "body": "d9f3b7324c",
+  "cache": "no-store",
+  "len": 18,
+  "location": "",
+  "status": 401,
+  "type": "application/json"
+ },
  "anonymous POST /admin/system/restart_app_only": {
   "body": "d9f3b7324c",
   "cache": "no-store",
@@ -3632,6 +3656,14 @@
   "type": "application/json"
  },
  "dealer POST /admin/system/pull_and_restart": {
+  "body": "d9f3b7324c",
+  "cache": "no-store",
+  "len": 18,
+  "location": "",
+  "status": 403,
+  "type": "application/json"
+ },
+ "dealer POST /admin/system/request_feeder_refresh": {
   "body": "d9f3b7324c",
   "cache": "no-store",
   "len": 18,

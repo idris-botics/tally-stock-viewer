@@ -34,6 +34,7 @@ class Rig:
         self.requests = []           # (time, kind)
         self.pushes = []             # (time, body)
         self.push_headers = []
+        self.offers = []             # request ids the website offers in its next answers (one per push), for the "ask the shop to reload" button
         rig = self
 
         class Tally(BaseHTTPRequestHandler):
@@ -47,7 +48,10 @@ class Rig:
             def do_POST(self):
                 rig.push_headers.append(dict(self.headers))
                 rig.pushes.append((time.time(), json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))))
-                out = rig.intake_body; self.send_response(rig.intake_status); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+                out = rig.intake_body
+                if rig.offers:
+                    out = json.dumps(dict(json.loads(out), refresh_requested=rig.offers.pop(0))).encode()
+                self.send_response(rig.intake_status); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
             def log_message(self, *a): pass
 
         tp, ip = free_port(), free_port()

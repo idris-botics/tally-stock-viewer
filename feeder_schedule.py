@@ -10,8 +10,10 @@ lists. The feeder kept the empty car list and sent it for ~8 hours; the website 
   * wait_until_ready    at startup it waits (up to 5 minutes) until Tally has a company and stock items;
   * refusal_reason /    a push the website refused because of the lists makes the feeder reload them, never in a tight loop;
     RefusedPushWatch
+  * WebsiteRequest      a reload asked for on the website's System page: taken once, one at a time, and its result reported back;
   * RefreshPlan         puts those together with the manual flag and the periodic refresh.
 """
+import json
 import time
 
 KEEP_PERCENT = 50                                # a list under this share of the last good one is not believed
@@ -137,9 +139,51 @@ class RefusedPushWatch:
         self.next_ok = None
 
 
+WEBSITE_REASON = "requested from website"
+REPORT_REASON_MAX = 120
+
+
+class WebsiteRequest:
+    """A reload asked for on the website's System page. The website offers a request id in the answer to a push; offered() says
+    whether to start one (never for garbage, for the id already handled, or while another one is still running). When the refresh is over,
+    finished() keeps the result and header() gives the text to send with the next push until delivered() says the website has it."""
+
+    def __init__(self):
+        self.pending = None          # the id being worked on
+        self.last_id = None          # the last id taken: the website offering it again (a lost answer) does not start it again
+        self._report = None
+
+    def offered(self, value):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 10 ** 9:
+            return False
+        if value == self.last_id or self.pending is not None:
+            return False
+        self.pending = self.last_id = value
+        return True
+
+    def finished(self, state, cars=None, items=None, reason=None):
+        """state: "done" (with the counts) or "failed" (with a short reason)."""
+        if self.pending is None:
+            return
+        report = {"id": self.pending, "state": state}
+        if state == "done":
+            report.update(cars=int(cars or 0), items=int(items or 0))
+        else:
+            clean = "".join(ch for ch in str(reason or "") if ch.isprintable()).strip()
+            report["reason"] = clean[:REPORT_REASON_MAX] or "no reason given"
+        self._report = report
+        self.pending = None
+
+    def header(self):
+        return json.dumps(self._report, separators=(",", ":")) if self._report else ""
+
+    def delivered(self):
+        self._report = None
+
+
 class RefreshPlan:
     """Which full refresh is due now, and why. reason() gives the answer (None = none); refreshed() and push_result() feed it.
-    Order: startup, the shop's manual flag, a refused push, an early retry, the periodic refresh."""
+    Order: startup, the shop's manual flag, a reload asked for on the website, a refused push, an early retry, the periodic refresh."""
 
     def __init__(self, full_interval_seconds, clock=time.monotonic, steps=EARLY_RETRY_MINUTES):
         self.clock = clock
@@ -148,12 +192,18 @@ class RefreshPlan:
         self.early = EarlyRetry(steps, clock)
         self.refusals = RefusedPushWatch(steps, clock)
         self.pending = None
+        self.website = False
+
+    def website_asked(self):
+        self.website = True
 
     def reason(self, manual_flag):
         if self.last_done is None:
             return "startup"
         if manual_flag:
             return "manual"
+        if self.website:
+            return WEBSITE_REASON
         if self.pending:
             return self.pending
         if self.early.due():
@@ -162,15 +212,22 @@ class RefreshPlan:
             return "timer"
         return None
 
-    def refreshed(self, sane, resets_timer=True):
-        """A full refresh finished without an error. `sane` is False when a guard kept an old list instead of Tally's answer."""
+    def refreshed(self, sane, resets_timer=True, reason=None):
+        """A full refresh finished without an error. `sane` is False when a guard kept an old list instead of Tally's answer.
+        `reason` is why it ran: only a refresh that was asked for on the website settles that request."""
         if resets_timer:
             self.last_done = self.clock()
+        if reason == WEBSITE_REASON:
+            self.website = False
         self.pending = None
         if sane:
             self.early.lists_good()
         else:
             self.early.lists_bad()
+
+    def website_failed(self):
+        """The refresh asked for on the website could not run (an error): it is not retried in a loop; the report says it failed."""
+        self.website = False
 
     def push_result(self, status, body):
         """The website's answer to a push. Returns the reason when the feeder should reload the lists now (never in a tight loop)."""

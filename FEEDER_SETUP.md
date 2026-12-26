@@ -84,6 +84,10 @@ FEEDER_FULL_REFRESH_HOURS=6
   last good one is not saved (the log says `keeping the last good car list`), the full refresh is tried again after 5, 10, 20, 40, then
   every 60 minutes (`FEEDER_EARLY_RETRY_MINUTES`, default `5,10,20,40,60`); an empty car list is never pushed; and when the website
   refuses a push because of those lists the feeder reloads them (`Website refused the push (...); reloading the lists from Tally`).
+- The System page's **Ask the shop to reload from Tally** button (admin, paired browser) leaves a request on the website; the feeder
+  sees it in the answer to its next push (`Website asked for a refresh (request N)`), runs a full refresh with
+  `reason=requested from website` on its next cycle, and reports `done` (cars, items) or `failed` (a short reason) with a later push.
+  A second press while one is waiting changes nothing. An older feeder just ignores it (the page then says nobody answered).
 
 `MACHINE_ROLE=feeder` marks this PC as feeder-only: `serve.py`, `launcher.pyw`,
 `relaunch_helper.py`, `python app.py` and `update_app.bat` / `first_time_setup.bat` all refuse to

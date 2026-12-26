@@ -74,16 +74,26 @@ TALLY_WAIT_STEP_SECONDS = float(os.environ.get("FEEDER_TALLY_WAIT_STEP_SECONDS",
 EARLY_RETRY_STEPS = feeder_schedule.parse_minutes(os.environ.get("FEEDER_EARLY_RETRY_MINUTES", ""))
 
 _plan = feeder_schedule.RefreshPlan(FULL_REFRESH_INTERVAL_SECONDS, steps=EARLY_RETRY_STEPS)
+_website = feeder_schedule.WebsiteRequest()                  # a reload asked for on the website's System page
+site.feeder_refresh_header = _website.header                 # the site's push attaches this (X-Feeder-Refresh) until the website has it
 _last_refresh = {"sane": True, "notes": []}      # what the latest full refresh found: did a guard keep an old list?
 
 
 def push_to_cloud():
     """The site's own push (never raises; logs its own success/failure). If the website refused it because of the car or
     hierarchy lists, the next cycle reloads them from Tally (never in a tight loop: see feeder_schedule.RefusedPushWatch)."""
+    carried_report = bool(_website.header())
     result = site._push_data_to_cloud()
     try:
         if isinstance(result, dict) and result.get("sent"):
-            reason = _plan.push_result(result.get("status"), result.get("body"))
+            status, body = result.get("status"), result.get("body")
+            if carried_report and status in (200, 422):
+                _website.delivered()                          # the website has read the result of the reload it asked for
+            asked = body.get("refresh_requested") if isinstance(body, dict) else None
+            if _website.offered(asked):
+                logger.info("Website asked for a refresh (request %s)", asked)
+                _plan.website_asked()
+            reason = _plan.push_result(status, body)
             if reason:
                 logger.warning("Website refused the push (%s); reloading the lists from Tally", reason)
     except Exception:
@@ -175,6 +185,13 @@ def run_full_refresh(reason="timer"):
     tally_seconds = time.perf_counter() - started
     _last_refresh["notes"] = list(site.master_guard_events)
     _last_refresh["sane"] = not _last_refresh["notes"]
+    if reason == feeder_schedule.WEBSITE_REASON:
+        # The result goes to the website with the push just below. "Done" only when no old list had to be kept.
+        if _last_refresh["sane"]:
+            cars, items = site.saved_master_counts()
+            _website.finished("done", cars=cars, items=items)
+        else:
+            _website.finished("failed", reason="; ".join(_last_refresh["notes"]))
     logger.info(
         "Full refresh from Tally completed: reason=%s, Tally export %.1fs (car master %.1fs, hierarchy %.1fs, stock %.1fs)%s",
         reason, tally_seconds, t_cars, t_hier, t_stock, "" if _last_refresh["sane"] else "; an old list was kept (not sane)",
@@ -366,7 +383,7 @@ def main():
         try:
             if reason:
                 run_full_refresh(reason)
-                _plan.refreshed(_last_refresh["sane"])
+                _plan.refreshed(_last_refresh["sane"], reason=reason)
                 watch.after_full_refresh()
                 _clear_flag(flag)
             else:
@@ -387,6 +404,9 @@ def main():
                     push_to_cloud()
             cycle_ok = True
         except Exception as exc:  # one bad cycle must never end the process
+            if reason == feeder_schedule.WEBSITE_REASON:
+                _plan.website_failed()                      # not retried in a loop; the website is told it failed
+                _website.finished("failed", reason="the refresh from Tally failed: %s" % (str(exc) or type(exc).__name__))
             logger.exception(
                 "%s failed (will retry in %ss): %s",
                 ("Full refresh (%s)" % reason) if reason else "Stock export", site.ITEM_EXPORT_INTERVAL, exc,
