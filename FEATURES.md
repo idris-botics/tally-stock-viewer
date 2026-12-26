@@ -1,8 +1,14 @@
 # Tally Stock Viewer - What This Actually Is
 
-A self-hosted stock/catalog system that connects to Tally Prime, matches product
-photos to stock items, and shows a searchable catalog to admin and
-customer users - built and run by one person on an office PC.
+A stock/catalog system that connects to Tally Prime, matches product
+photos to stock items, shows a searchable live catalog to dealers and admins, and helps the admin
+decide what to order - built and run by one person. Since late 2026 it runs as **two parts**: the
+website on Render (all data, logins and photos) and a small *feeder* on the shop's Tally PC that
+sends stock and sales to it (see `SOFTWARE_DEEP_DIVE.md` section 0). The original single-office-PC mode
+is kept as a backup. To set it up for another company, see `docs/NEW_COMPANY.md`.
+
+This list was brought up to date on 2026-12-27; the sections after "Cloud deployment" describe what
+was added between October and December 2026.
 
 ## Features
 
@@ -81,6 +87,32 @@ customer users - built and run by one person on an office PC.
 - A second, cloud-hosted deployment (e.g. Render) can serve the public site without ever needing to reach Tally directly - the office PC pushes fresh stock/car/hierarchy data to it after every local refresh instead
 - Fully optional and off by default; the office PC's own behavior is completely unaffected unless deliberately configured
 
+**Two-part setup and feeder safeguards** (details: `SOFTWARE_DEEP_DIVE.md` sections 0, 31, 32; `FEEDER_SETUP.md`; `docs/RUNBOOK.md`)
+- The feeder (`feeder.py`, a Windows scheduled task on the shop PC) reads Tally every 3 minutes and sends car list, hierarchy and stock to the website, which refuses anything invalid before writing it and keeps serving the last good data
+- An **empty or collapsed answer from Tally is never believed**: a car list that is empty or under half of the last good one is not saved or sent (the 26 Dec 2026 incident, when Tally was still opening and the site refused every push for eight hours); the feeder waits up to 5 minutes for Tally at start-up, retries early after 5, 10, 20, 40, 60 minutes, and reloads the lists by itself when the website refuses a push because of them
+- **The website says so when it matters**: a red line on the System page and the Stock Management page when the shop's pushes are being refused for over 15 minutes, or nothing has arrived for over 30 minutes during shop hours
+- The System page's **"Ask the shop to reload from Tally"** button makes the feeder reload everything and shows in words what happened: requested, picked up, done (with the car and item counts), failed (with the reason), or "the shop PC has not answered"
+- Shop-visit updater `SHOP_UPDATE.bat` asks Windows for administrator rights by itself and lists scheduled tasks if it cannot find the feeder
+- The shop PC reports its own state (code version, last update result, latest warning) with every push; shown in the Sales data box
+- **Remote updates**: the shop PC checks GitHub every 10 minutes for a release signed with the owner's private key, updates or rolls back by itself, and can change a short list of settings, so the owner can change the shop PC from a laptop without remote desktop
+
+**Stock Management (admin only, phone-first)**
+- Learns from what actually happens: changes between consecutive stock pushes, plus the shop's **sales and purchase vouchers** read from Tally one month at a time (no customer, amount or voucher number ever leaves the shop PC)
+- Tabs: *Needs restocking* (Order first, Sold out, Last piece, Cars running thin), *Order list* (copy as text, print, Excel), *Ordered* (open orders with expected dates, overdue badges, received by itself when the stock rises), *Slow stock*
+- Suggests how many to order from what the shop usually buys; learns how often designs sell again; ignores one-off big bills
+- Orders made on paper or in Excel can be imported (nothing saved until a check screen is confirmed); the shop's own order sheet is understood
+- History: a year or more back, loaded slowly at quiet times, one Tally company per year handled
+- A *Sales data* box shows what has arrived, what was refused, and what the shop PC reports
+
+**Usage Charts and the long-term archive**
+- Dealer and admin activity is kept as 90 days of detail plus permanent daily/hourly summaries; whole old months are written, verified and then removed from the database into a separate Google Drive archive folder
+- Charts: weekday-by-hour heatmap, Sunday versus the rest, new versus returning dealers, dormant dealers; the most-opened cars order Training Mode's list
+
+**Safer sessions and tests**
+- Pausing, deleting or resetting a dealer ends their open sessions; Training tools are admin-only
+- Open pages notice a new deploy and refresh (build id)
+- About 870 automated tests (`tests/check_all.py`) run against copies of the code with fake Tally, Drive and website, plus golden snapshots of every route for every role
+
 **Installable customer app (PWA)**
 - The customer-facing view installs like a native app (home screen icon, no browser chrome) - admin sessions are completely unaffected, no install prompt ever offered there
 - A conservative service worker: always fetches live data first, only ever falls back to a clear "you're offline" message - it never silently shows stale stock/catalog data as if it were current
@@ -101,7 +133,7 @@ customer users - built and run by one person on an office PC.
 - UX details that only get added after actually using the tool day to day: the currently-matched-image preview, stale-data warning with plain-words failure reasons, sticky nav, bulk pause/resume, pre-selected training links from design cards
 
 **Where it's still workshop-grade, not enterprise:**
-- No real automated test coverage (`test_tally.py` is a single 52-line script, not a suite)
+- Automated tests are broad (about 870, with route-by-role snapshots) but cover no real browser, real Tally, real Google Drive or real Render; a handful of phone-layout browser tests and one speed test currently fail on the development laptop and are known, unrelated to recent work
 - Matching is heuristic/rule-based, not ML - it won't get smarter on its own
 - Single admin account model; no granular permissions
 - Runs on one office PC with a tray launcher rather than a managed server - fine for the current scale, would need rework to scale past it
@@ -110,10 +142,10 @@ Overall: a genuinely useful, correctly-engineered internal tool - not a toy, not
 
 ## How much effort this took
 
-From the repo history: 110 commits spanning **2026-05-20 to 2026-09-27** (about 19 weeks), plus four separate written guides (`MASTER_SETUP.md`, `GOING_PUBLIC.md`, `SOFTWARE_DEEP_DIVE.md`, and this one) documenting setup, public rollout, cloud deployment, and architecture.
+From the repo history: 232 commits spanning **2026-05-20 to 2026-12-26** (about 31 weeks), plus written guides: `MASTER_SETUP.md`, `GOING_PUBLIC.md`, `MIGRATION_DAY_INSTRUCTIONS.md`, `SOFTWARE_DEEP_DIVE.md`, this one, `FEEDER_SETUP.md`, and `docs/` (operations runbook, sales sync, remote updates, shop visit, usage archive, and the new-company guide). The numbers below were counted in September and the routes and tests were recounted in December (113 routes, about 870 tests); the paragraph after the list describes the September state, and the sections above describe what came after.
 
 That includes:
-- 96 Flask routes covering auth, stock, training, bulk matching, accounts, search, remote system management, material-tier categorization, the prioritized work queue, cloud backup control, a cloud-instance data intake endpoint, and a token-triggered remote rescan endpoint
+- 113 Flask routes (96 in September) covering auth, stock, training, bulk matching, accounts, search, remote system management, material-tier categorization, the prioritized work queue, cloud backup control, a cloud-instance data intake endpoint, and a token-triggered remote rescan endpoint
 - A custom XML request/response layer for talking to Tally directly (no official SDK), including TDL collection requests tuned against real production timing measurements
 - A full account-management system with pause/resume/bulk actions and audit logging, now with its own secondary password gate independent of the admin login - that gate password is itself DB-backed and admin-changeable with an `.env`-based recovery key, self-service password change exists for any logged-in user, and a forgotten dealer code is reset by an admin from the accounts table
 - A machine-to-machine image sync path (`push_new_images.py` + a token-checked `/admin/system/trigger_rescan` endpoint) so new photos taken on a Tally-side machine reach a cloud deployment's disk and get scanned in without anyone opening Training Mode

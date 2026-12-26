@@ -4,6 +4,11 @@
 > Tally machine (see `FEEDER_SETUP.md`). This guide (Cloudflare Tunnel from the office PC)
 > is only needed if the old spare PC is switched on as a manual full-site backup. Stop the
 > feeder first if you do that.
+>
+> Still current: **section 11** (Google Drive backup) and **section 12** (Render). For the
+> whole current setup in one place, and for making a copy for a different company, see
+> `docs/NEW_COMPANY.md` and `docs/RUNBOOK.md`. On Render also set `SESSION_COOKIE_SECURE=1`
+> and attach a disk at `data/`; the nightly backup time is `CLOUD_BACKUP_DAILY_TIME` (IST).
 
 This guide covers the public internet setup for the stock viewer.
 It assumes the office PC is already working locally through `MASTER_SETUP.md`.

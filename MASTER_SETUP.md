@@ -420,3 +420,12 @@ Use `SOFTWARE_DEEP_DIVE.md` for:
 - code structure
 - runtime architecture
 - database and route behavior
+
+Use these for the current two-part setup (updated 2026-12-27):
+- `FEEDER_SETUP.md`: the Tally machine (the feeder), including what it does when Tally answers empty
+- `docs/RUNBOOK.md`: daily health check, deploy rules, restore, every setting, Stock Management rules
+- `docs/SHOP_VISIT.md`, `docs/REMOTE_UPDATE.md`: updating the shop PC (by hand, or from your laptop)
+- `docs/SALES_SYNC.md`: how sales and purchases reach the website
+- `docs/ACTIVITY_ARCHIVE.md`: usage history and its Drive archive
+- `docs/NEW_COMPANY.md`: setting up a separate copy for another company
+- `README.md`: the index of all of the above

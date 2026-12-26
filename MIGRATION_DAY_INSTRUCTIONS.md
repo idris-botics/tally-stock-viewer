@@ -1,5 +1,11 @@
 # Migration Day Instructions — Old PC → New PC + Render
 
+> **Status (2026-12-27): done.** The first company's site now runs on Render with a separate feeder
+> PC, as described in `docs/RUNBOOK.md` and `FEEDER_SETUP.md`. This file is kept as a record, and as a
+> model for the first data load of any new site (for example the copy for another company in
+> `docs/NEW_COMPANY.md`: the steps that copy `mappings.db`, the photo folder and the Google Drive
+> token onto Render's disk work the same way; use the new company's own paths, tokens and addresses).
+
 **Before you start:** you've already copied the entire `tally_stock` folder from the old machine to the new machine, byte-for-byte. This document covers everything from here onward, in the correct order. Follow it top to bottom — don't skip ahead to shutting down the old machine until every step is confirmed.
 
 ---

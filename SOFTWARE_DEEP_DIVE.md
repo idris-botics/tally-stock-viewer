@@ -15,16 +15,19 @@ It is intended for technical maintenance, not office staff operations.
 
 Imports `app.py` as a module and calls its existing, hardened functions unchanged - it only decides when: `fetch_car_master_from_tally()` + `save_car_master_to_file()`, `fetch_main_hierarchy_from_tally()` + `save_main_hierarchy_to_file()`, `fetch_item_stock_flat()`, then `_push_data_to_cloud()`. Importing `app.py` starts no threads (background work only starts from `start_background_startup_tasks()`, which `serve.py`/`__main__` call). The one import side effect that mattered was `db.init_database()` (would create `mappings.db`); it is now skipped when `FEEDER_MODE=1`, which `feeder.py` sets before importing. `feeder.py` also `chdir`s to the project folder (the cache-file paths are relative) and creates `data/` (Tally cache files, not the database).
 
-Schedule: a full refresh on startup, a stock export every `TALLY_EXPORT_INTERVAL` (180s), and a full refresh again every `FEEDER_FULL_REFRESH_HOURS` (6h; the full site only did this on startup or a manual Full Refresh, which nobody can click on a headless feeder). A failed startup full refresh is retried each cycle until it succeeds. Each cycle is wrapped in try/except; logs go to `logs/feeder.log`. It exits with code 2 if `CLOUD_SYNC_URL`/`CLOUD_SYNC_TOKEN` are unset. `scripts/register_feeder_task.ps1` registers the task (boot trigger plus a daily trigger repeating every 5 minutes with `MultipleInstances=IgnoreNew`, so a dead feeder is started again within 5 minutes; no execution time limit; Task Scheduler's own "restart on failure" is also set but was verified NOT to fire when the process is killed, which is why the repeating trigger exists); `update_feeder.bat` is the update script.
+Schedule: wait for Tally to be ready (up to 5 minutes), a full refresh on startup, a stock export every `TALLY_EXPORT_INTERVAL` (180s), and a full refresh again every `FEEDER_FULL_REFRESH_HOURS` (6h; the full site only did this on startup or a manual Full Refresh, which nobody can click on a headless feeder). Extra full refreshes run when the shop double-clicks `refresh_feeder_now.bat`, when an admin presses the System page's "Ask the shop to reload from Tally", when the website refused a push because of the lists, and early (5/10/20/40/60 minutes) after Tally answered a list empty or collapsed; empty or collapsed answers are never saved or pushed (section 31). It also runs the sales and purchase sync (section 33) after the stock push and reports its own status to the website (section 32). A failed startup full refresh is retried each cycle until it succeeds. Each cycle is wrapped in try/except; logs go to `logs/feeder.log`. It exits with code 2 if `CLOUD_SYNC_URL`/`CLOUD_SYNC_TOKEN` are unset. `scripts/register_feeder_task.ps1` registers the task (boot trigger plus a daily trigger repeating every 5 minutes with `MultipleInstances=IgnoreNew`, so a dead feeder is started again within 5 minutes; no execution time limit; Task Scheduler's own "restart on failure" is also set but was verified NOT to fire when the process is killed, which is why the repeating trigger exists); `update_feeder.bat` is the update script.
 
 ## 1. System purpose
 
-The application is a Windows-hosted Flask system for:
-- reading stock and car-group data from Tally
+The application is a Flask system for:
+- reading stock, car-group and (for Stock Management) sales and purchase data from Tally, on the shop PC
 - matching stock items to car models
 - mapping product images to stock items
-- showing images to admin and customer users
-- running unattended on an office PC through a tray launcher
+- showing images and live stock to admin and customer (dealer) users
+- helping the admin decide what to order (Stock Management, section 34)
+- running in production on Render, fed by the shop PC's feeder (section 0); the original single-PC mode (tray launcher on an office PC) is kept as a legacy backup
+
+To reuse the code for another company, see `docs/NEW_COMPANY.md`.
 
 ## 2. Runtime architecture
 
@@ -115,6 +118,10 @@ Important configuration groups:
 ### Cloud backup (Google Drive) — see section 25
 - `GDRIVE_OAUTH_CLIENT_SECRETS_PATH`, `GDRIVE_OAUTH_TOKEN_PATH`, `GDRIVE_BACKUP_FOLDER_ID` — all required together; missing any one keeps the feature a clean no-op
 - `CLOUD_BACKUP_INTERVAL` — seconds between scheduled syncs (default `259200` / 3 days)
+
+### Newer settings (feeder, sales, activity)
+
+The feeder's timing and safeguard settings (`FEEDER_TALLY_WAIT_SECONDS`, `FEEDER_EARLY_RETRY_MINUTES`, `FEEDER_NEW_ITEM_MIN_MINUTES`, ...) are in section 31 and `docs/RUNBOOK.md` section 2; the sales and purchase sync settings (`SALES_*`, `PURCHASE_SYNC`) are in `docs/SALES_SYNC.md`; the usage-activity ones (`ACTIVITY_RETENTION_DAYS`, `ACTIVITY_ARCHIVE_DRY_RUN`) in `docs/ACTIVITY_ARCHIVE.md`. The nightly backup time is `CLOUD_BACKUP_DAILY_TIME` (IST, default `02:00`; `CLOUD_BACKUP_INTERVAL` above is only the fallback if that is unset or not `HH:MM`), and `INTAKE_MAX_DROP_PERCENT` (default 50) refuses a stock push that would cut the cars or stock rows by more than that share.
 
 ### Cloud deployment (push-based sync to a cloud instance) — see section 26
 - `DISABLE_TALLY_SCHEDULING` — set on a cloud instance that can never reach Tally; `"1"`/`"true"`/`"yes"`, default off
@@ -608,6 +615,10 @@ Operational update path for Git-connected installs:
 
 The autostart check reads the registry value with `FOR /F` plus a plain string-equality comparison — NOT `findstr`. `findstr /C` literal matching was empirically found to fail unpredictably on Windows path patterns containing `\.` (e.g. `\.venv`); avoid `findstr` for path comparisons anywhere in this codebase.
 
+### `update_feeder.bat`, `refresh_feeder_now.bat`, `tools/shop/SHOP_UPDATE.bat`
+
+The shop PC's scripts (the feeder machine, not the legacy full-site PC). `update_feeder.bat` is the older by-hand update; `SHOP_UPDATE.bat` is the current one for a visit (asks for administrator rights by itself, section 36; walk-through in `docs/SHOP_VISIT.md`); `refresh_feeder_now.bat` creates `refresh_now.flag`, which makes the feeder do a full refresh within seconds. `scripts/register_feeder_task.ps1` registers the Windows task (section 0).
+
 ### `stop_server.py`
 
 Manual emergency stop helper for the server and tunnel PID files.
@@ -669,7 +680,9 @@ Every panel route requires BOTH the admin session (`@admin_required`) AND a pair
 - `GET /admin/system/tally_perf_test` — the browser-triggerable port of `scripts/measure_tally.ps1`: sends the old three export requests plus the current single-collection request through `_post_tally_with_retry()`, timing each and returning row counts and sample name/qty pairs; pre-checks reachability and multiple instances first. This is the measurement that justified the single-request export in section 9
 - `GET /admin/system/share_cache_files` — read-only listing of every file actually present in `data/share_cache/` (filename, `is_badge`, size, real mtime), newest first; lets an admin confirm whether a cached badge predates a given fix by comparing mtimes, without shell/RDP access
 - `POST /admin/system/clear_badge_cache` — deletes every `*_badge_*.jpg` file from `data/share_cache/` (plain, non-badged share cache is untouched); the manual, on-demand counterpart to `BADGE_FORMAT_VERSION`'s automatic invalidation (section 22) for whenever a full sweep is wanted without a developer involved
-- `GET /admin/system/env_summary`, `GET /admin/system/disk_usage`, `GET /admin/system/uptime` — environment/diagnostic read-outs
+- `GET /admin/system/env_summary`, `GET /admin/system/disk_usage`, `GET /admin/system/uptime`, `GET /admin/system/resource_usage` — environment/diagnostic read-outs
+- `GET /admin/system/feeder_status` — cloud mode only: when the feeder last pushed, whether that is stale (over 15 minutes), the red `stock_warnings` lines (section 32) and the state of the last "ask the shop to reload" request (`refresh`)
+- `POST /admin/system/request_feeder_refresh` — the "Ask the shop to reload from Tally" button (section 32); `400` on an instance that reads Tally itself
 - `GET /admin/system/cloud_backup/status` — running state, last run (with `verification`/`phase_timing`), live progress, skipped-run history (section 25)
 - `POST /admin/system/cloud_backup/authorize` — the one-time OAuth consent flow; `GET .../auth_status` polls it
 - `POST /admin/system/cloud_backup/sync_now` — manual trigger; `400` if not yet authorized
@@ -949,3 +962,62 @@ If you need to change a behavior, start here:
 - Render/PaaS hosting: `serve.py` (`PORT`, host binding, diagnostic prints), `app.py` (`_configure_logging`'s console handler, `"health"` in `PUBLIC_ENDPOINTS`)
 - installable PWA: `static/manifest.json`, `static/sw.js`, `static/icons/`, `templates/index.html` (customer-only `<head>` tags and SW registration, `maybeScrollToSectionFromUrl`)
 - persistent customer login: `app.py` (`_RoleAwareSessionInterface`, `CUSTOMER_SESSION_LIFETIME`)
+- feeder safeguards and scheduling rules (section 31): `feeder_schedule.py`, `feeder.py`, `app.py` (`guard_car_master`, `_push_data_to_cloud`, `saved_master_counts`)
+- what the website knows about the shop's pushes (section 32): `app.py` (`_stock_push_note`, `_stock_push_warning_lines`, `_feeder_refresh_*`, `/admin/system/request_feeder_refresh`), `shop_status.py`
+- sales and purchase sync, older years (section 33): `sales_sync.py`, `tally_sales.py`, `older_years.py`, `app.py` (`/admin/intake/sales`, `/admin/intake/purchases`), `docs/SALES_SYNC.md`
+- Stock Management (section 34): `app.py` (`/admin/stock_mgmt*`), `order_import.py`, `templates/stock_management.html`, `docs/RUNBOOK.md` sections 13-14
+- usage activity tiers (section 35): `activity_tiers.py`, `activity_insights.py`, `activity_archive.py`, `docs/ACTIVITY_ARCHIVE.md`
+- remote updates and the shop updater (section 36): `tools/shop/`, `tools/shop_release.py`, `docs/REMOTE_UPDATE.md`, `docs/SHOP_VISIT.md`
+- tests (section 38): `tests/check_all.py`, `tests/support.py`, `tests/golden/`
+- reusing this code for another company: `docs/NEW_COMPANY.md`
+
+## 31. Feeder safeguards and scheduling (`feeder_schedule.py`)
+
+`feeder_schedule.py` is pure logic (no Tally, no network, no files, no import of `app.py`; every clock is passed in) so the tests move time by hand. `feeder.py` does the real work and only asks it what to do. It exists because of the incident on 2026-12-26: Tally was still opening the company and answered the car master and the stock-item master with **empty lists**; the feeder accepted the empty car list, every push carried 0 cars, and the website refused each one (HTTP 422 `car_master is empty or not a list`) for about eight hours.
+
+- **Never believe an empty or collapsed list.** `master_is_sane(new, last_good)`: a list that is empty, or under `KEEP_PERCENT` (50) of the last good list, is not saved. `app.guard_car_master()` compares the car list with `data/car_master.json`; the same rule guards the hierarchy inside `fetch_main_hierarchy_from_tally()` (its existing "keep what we have" fallback now also records a guard event). With no saved list yet (a first install) the answer is always used. The log says `Tally returned N cars (last good: M); keeping the last good car list`. A real, intended drop of more than half the cars is held by this guard too and needs a manual look.
+- **Retry early, not in six hours.** After a refresh that kept an old list, `EarlyRetry` asks again after 5, 10, 20, 40, then every 60 minutes (`FEEDER_EARLY_RETRY_MINUTES`) until the answer is sane, then the normal rhythm resumes.
+- **Wait for Tally at startup.** `wait_until_ready()` probes every 15 s for up to 5 minutes (`FEEDER_TALLY_WAIT_SECONDS`, `FEEDER_TALLY_WAIT_STEP_SECONDS`) until Tally names a company **and** a small stock-item request returns at least one item (`tally_ready()`; the probe is the collection `Feeder Ready Probe`, item names only). Then the startup refresh runs, ready or not, so a Tally that never becomes ready cannot block the feeder; it logs one line either way.
+- **Never push an empty car master.** `_push_data_to_cloud()` returns `{"sent": False, "why": "car list is empty"}` and logs `Not pushing: the car list is empty; waiting for a good refresh from Tally` at most once an hour. The website's own refusal of an empty list is unchanged.
+- **React to a refusal.** `_push_data_to_cloud()` now returns `{"sent", "status", "body"}`; `refusal_reason()` recognises HTTP 422 with `"refused": true` whose reason names `car_master` or `hierarchy`; `RefusedPushWatch` then lets the next cycle reload the lists, with 5/10/20/40/60-minute back-off (reset by an accepted push), logging `Website refused the push (...); reloading the lists from Tally`.
+- **`RefreshPlan.reason()`** puts it together, in this order: `startup`, `manual` (the `refresh_now.flag` file), `requested from website` (section 32), `refused push`, `early retry`, `timer` (the `FEEDER_FULL_REFRESH_HOURS` rhythm, default 6 h). `refreshed(sane, resets_timer, reason)` and `push_result(status, body)` feed it. Only a refresh that ran for the reason `requested from website` settles that request.
+
+Not done: replacing the fixed 6-hour full refresh with a cheap Tally "change check" (count plus highest AlterID of the masters every 15 minutes, a nightly safety refresh). It needs a measured check request against a running Tally (target under 1 s and under 50 KB) before it is worth building; the timer stays until then.
+
+## 32. What the website knows about the shop's pushes
+
+All of it is small text in `capture_meta` (or the shop-status file), never a payload or an item name, and written only **after a valid intake token**; none of it changes what the feeder is answered.
+
+- **Stock push record** (`_stock_push_note`): `stock_last_push_utc`, `stock_last_accepted_utc`, `stock_last_refused` (`{utc, since, status, reason<=120}`, cleared by the next accepted push). Written from `intake_sync_data` for a refused body (400), a refused list (422), a push that arrived but was not applied (503, 500) and an accepted one.
+- **Warning lines** (`_stock_push_warning_lines`): red lines on the System page (Feeder panel, `#stockPushAlert`) and at the top of Stock Management when (1) pushes are refused and nothing was accepted for more than 15 minutes, (2) no push at all for more than 30 minutes during shop hours (Monday-Saturday 10:00-19:30 India time, counted from opening time in the morning, never on Sunday). Silent until at least one push has ever been recorded. The hours are the constants `STOCK_SHOP_OPENS_MINUTE` / `STOCK_SHOP_CLOSES_MINUTE`. The Stock Management payload is cached by data version, so the warnings are added outside the cache. Dealer pages are untouched.
+- **The refresh button** (`POST /admin/system/request_feeder_refresh`, admin on a paired browser; section 21 gate): the site cannot reach Tally, so the button only leaves a note (`feeder_refresh`: id, state `requested`/`picked_up`/`done`/`failed`, times, who, counts, reason). The feeder learns of it from a field `refresh_requested: <id>` in the answer to its next push (both 200 and 422), runs a full refresh with reason `requested from website`, and reports `{"id", "state": "done", "cars", "items"}` or `{"id", "state": "failed", "reason"}` in the `X-Feeder-Refresh` header of its following pushes until a push is answered. Rules: one request at a time (a second press changes nothing), a request unanswered for 12 hours stops blocking, a request picked up but unreported for 30 minutes is offered again (the feeder ignores an id it already handled), after 10 minutes unpicked the page says the shop PC has not answered. The page text comes from `_feeder_refresh_status()`; `/admin/system/feeder_status` carries it as `refresh`. An older feeder simply ignores the field. Chosen over a new feeder-side endpoint because it needs no new route or token.
+- **Shop status** (`shop_status.py`): the feeder adds an `X-Shop-Status` header to its stock push (code version, last remote update result, latest warning, at most 1500 characters, whitelisted keys); the site keeps the latest report and shows it in the Stock Management "Sales data" box. It holds no token and no customer data.
+- **Feeder heartbeat**: `FEEDER_LAST_SEEN_AT` (persisted to a small file) drives the System page's "Feeder last seen" badge and the 15-minute stale flag.
+
+## 33. Sales and purchase sync, older years
+
+Described in full in `docs/SALES_SYNC.md`. Summary: the feeder (`sales_sync.py`, `tally_sales.py`) reads **one calendar month at a time** of sales vouchers and credit notes (and purchases and debit notes) from Tally, after the stock push, only when stock moved (plus a daily re-check), newest month first for history, and pushes to `POST /admin/intake/sales` and `/admin/intake/purchases` (same `X-Intake-Token`). Per line only an anonymous voucher key, the day, `sale`/`return` (or `purchase`/`purchase_return`), the item name, a whole quantity and a one-way hash of the company name are sent; party names, amounts and voucher numbers are never stored, logged or sent. The site pins the first company hash it accepts (409 on a mismatch), refuses empty pushes over a populated range (422), has its own lock and a 5-second database timeout so it never slows the stock push, and keeps sales lines about five years. Progress is kept on the shop PC in `data/sales_sync_state.json`. Tally is never asked for a company by name (an unloaded company name crashed Tally once); older years are detected from the **selected** company (`older_years.py`). Reads only see Tally's own period (Alt+F2); the upgraded Tally answers months before it when asked by explicit dates. Settings: `SALES_SYNC`, `SALES_BACKFILL`, `SALES_BACKFILL_DAYS`, `SALES_READ_AT`, `SALES_SHOP_HOURS`, `PURCHASE_SYNC`, `SALES_OLDER_YEARS` and friends (table in `docs/SALES_SYNC.md`).
+
+## 34. Stock Management (admin only)
+
+`/admin/stock_mgmt` (page) and `/admin/stock_mgmt/data`, `/export`, `/settings`, `/draft`, `/orders`, `/import`, `/sales_status`, `/sales_reset_company`. Admin only, phone-first. It learns from two sources, nothing typed by hand: the **changes between consecutive stock pushes** (restocks, sell-outs, comebacks, recorded by `_capture_stock_changes` on the cloud instance only) and the **sales and purchase lines** of section 33. Tabs: Needs restocking (Order first, Sold out, Last piece, Cars running thin), Order list, Ordered, Slow stock. Suggested quantities use the shop's usual purchase size; "sold again" shares are learned from the stored sales; an order is marked received by itself when that design's stock rises (and can be put right); orders made elsewhere can be imported from Excel (`order_import.py`, nothing saved until the check screen is confirmed). A push where 15% (and at least 50) of the items vanish at once is treated as a glitch and recorded only if the same picture arrives three pushes in a row. Everything lives in tables inside `mappings.db`, so the nightly backup covers it. `docs/RUNBOOK.md` sections 13-14 hold the rules, defaults and settings in plain words.
+
+## 35. Usage activity tiers
+
+Dealer and admin actions go to `user_activity`; the Usage Charts read it. `activity_tiers.py` keeps 90 days of raw rows (`ACTIVITY_RETENTION_DAYS`), permanent daily/hourly/top-monthly summaries, and `activity_archive.py` writes whole old months as `YYYY-MM.jsonl.gz` to a separate Google Drive folder (verified by size, md5, row count and checksum before the rows are deleted), only after a successful nightly backup and inside its lock. `activity_insights.py` adds the extra Usage Charts panels (weekday x hour heatmap, Sunday versus the rest, new versus returning dealers, dormant dealers, previous-period comparison) from the permanent summaries, dealers only. Which cars dealers open most (which orders Training Mode's list) comes from the same activity log. See `docs/ACTIVITY_ARCHIVE.md`.
+
+## 36. Remote updates and the shop updater
+
+`tools/shop/remote_agent.py` runs on the shop PC as the scheduled task `TallyRemoteUpdate`, looks every 10 minutes for a git tag `shop-release-N` on GitHub, verifies its **SSH signature** against `tools/shop/shop_owner.pub`, updates and rolls back by itself, and may change only a short whitelist of `.env` settings (`SETTINGS` in the agent; never tokens, addresses or `MACHINE_ROLE`). `tools/shop_release.py` (owner's laptop) creates the key (`init-key`) and the releases (`new`, with `--set NAME=value`). `tools/shop/SHOP_UPDATE.bat` is the by-hand updater for a visit: it asks Windows for **administrator rights by itself** (the feeder task runs as administrator, so a normal window can neither see nor restart it; `--elevated` marks the second copy so it can never loop), checks git and the folder, backs up, updates, restarts the task and says what happened; if it cannot find the task it lists the scheduled tasks that run python or point at its folder. Its first stage is single-line commands only so it still works pasted with LF line endings. See `docs/REMOTE_UPDATE.md` and `docs/SHOP_VISIT.md`.
+
+## 37. Sessions, build id and small guards
+
+- **Session revocation**: `users.session_epoch` is stored in the cookie; pausing, deleting or resetting a dealer's account bumps it and ends that dealer's sessions on their next request (a cookie from before this existed counts as epoch 0).
+- **Training tools are admin-only** (dealers get 403); `tests/test_role_matrix.py` walks every GET route as every role.
+- **App build id** (`compute_app_build_id`): on Render the deployed git commit (`RENDER_GIT_COMMIT`), elsewhere a hash of `templates/` and `static/`. `static/data_sync.js` compares it with the id embedded in an open page so a tab left open across a deploy notices and reloads.
+- **Silent failure blocks** log one warning each (tests enforce it), and the intake routes validate bodies before writing anything (`_validate_intake_payload`, `_intake_plausibility_error`; `INTAKE_MAX_DROP_PERCENT`).
+- **Machine role** (`machine_role.py`): `MACHINE_ROLE=feeder` makes every web-app entry point refuse to start and the database refuse to open on the shop PC.
+
+## 38. Automated tests
+
+`python tests/check_all.py` copies the code (never `data/`, `logs/`, `.env`, `.git`, `.venv`) into a scratch folder and runs every `tests/test_*.py` there with fakes only: no real Tally, Drive or website is ever contacted. About 870 tests across 48 files at the time of writing. `-k <word>` runs only modules whose name contains the word; `--update` rewrites the golden snapshots in `tests/golden/` (route table, URL map, and one fingerprint per route per role) **only** when a change is intended, then read `git diff tests/golden`. Time-dependent code is tested with fixed instants (the website's `_stock_now_utc()` is patched; the feeder logic takes injected clocks). The feeder tests run the real `feeder.py` as a subprocess against a pretend Tally and a pretend website (`tests/test_feeder_refresh.py`'s `Rig`); the shop updater's `.bat` tests run it with fake `schtasks`, `net` and PowerShell. Known not covered: a real browser or phone, real Drive, real Tally, real Render, real data volume. A few phone-layout browser tests and one speed test can fail on some machines; compare with an untouched checkout before worrying.
