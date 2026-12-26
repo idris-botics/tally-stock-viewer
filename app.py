@@ -6199,6 +6199,73 @@ def _shop_status_lines():
         return []
 
 
+# What the admin pages say about the shop's STOCK pushes (small texts in capture_meta, never a payload or an item name):
+#   stock_last_push_utc      when the last push arrived after a valid token, accepted or not
+#   stock_last_accepted_utc  when the last push was accepted
+#   stock_last_refused       {"utc", "since", "status", "reason"}: the last refused push; "since" is the first refusal of this run. Cleared by the next accepted push.
+STOCK_PUSH_REFUSED_AFTER_MINUTES = 15       # a refusal is shown once nothing has been accepted for longer than this
+STOCK_PUSH_SILENT_MINUTES = 30              # no push at all for longer than this, during shop hours, is shown
+STOCK_SHOP_OPENS_MINUTE, STOCK_SHOP_CLOSES_MINUTE = 10 * 60, 19 * 60 + 30     # Monday to Saturday, India time (Sunday is closed)
+STOCK_PUSH_META_KEYS = ("stock_last_push_utc", "stock_last_accepted_utc", "stock_last_refused")
+
+
+def _stock_push_note(outcome, status=None, reason=None):
+    """Remembers a stock push for the admin pages. outcome: "accepted", "refused" (with its HTTP status and a reason, kept to 120
+    characters) or "arrived" (it came but was neither, e.g. the site was busy). Called only once the intake token was accepted.
+    Never raises and never changes the answer to the feeder."""
+    try:
+        now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
+        with _short_db_connection(SALES_DB_TIMEOUT_SECONDS) as conn:
+            _capture_meta_set(conn, "stock_last_push_utc", now_text)
+            if outcome == "accepted":
+                _capture_meta_set(conn, "stock_last_accepted_utc", now_text)
+                conn.execute("DELETE FROM capture_meta WHERE key = 'stock_last_refused'")
+            elif outcome == "refused":
+                previous = _json_dict(_capture_meta_get(conn, "stock_last_refused"))
+                _capture_meta_set(conn, "stock_last_refused", json.dumps({
+                    "utc": now_text, "since": (previous or {}).get("since") or now_text,
+                    "status": status, "reason": str(reason)[:120]}))
+    except Exception:
+        logger.warning("Could not record the shop's stock push")
+
+
+def _stock_push_warning_lines():
+    """The red lines for the admin pages: [] when all is well. (1) the shop's stock pushes are being refused and nothing has been
+    accepted for more than 15 minutes; (2) no push at all (not even a refused one) for more than 30 minutes during shop hours
+    (Monday to Saturday 10:00-19:30 India time; the silence counts from opening time in the morning). Never raises."""
+    try:
+        with db.get_connection() as conn:
+            meta = {row[0]: row[1] for row in conn.execute(
+                "SELECT key, value FROM capture_meta WHERE key IN (?, ?, ?)", STOCK_PUSH_META_KEYS)}
+        now = _stock_now_utc()
+        refused = _json_dict(meta.get("stock_last_refused"))
+        last_push = _parse_utc(meta.get("stock_last_push_utc"))
+        accepted = _parse_utc(meta.get("stock_last_accepted_utc"))
+        heartbeat = FEEDER_LAST_SEEN_AT.replace(tzinfo=timezone.utc) if FEEDER_LAST_SEEN_AT else None      # the older record of an accepted push (naive, UTC-valued)
+        accepted = accepted or heartbeat
+        last_push = max([moment for moment in (last_push, accepted) if moment], default=None)
+
+        def ist_text(moment):
+            return (moment + IST_OFFSET).strftime("%Y-%m-%d %H:%M")
+        lines = []
+        if refused and (accepted is None or (now - accepted).total_seconds() > STOCK_PUSH_REFUSED_AFTER_MINUTES * 60):
+            since = _parse_utc(refused.get("since")) or _parse_utc(refused.get("utc"))
+            showing = f"The site is showing stock from {ist_text(accepted)}." if accepted else "The site is showing the last stock it accepted earlier."
+            lines.append(f"The shop's stock updates are being refused since {ist_text(since) if since else 'an unknown time'}: "
+                         f"{refused.get('reason') or 'no reason given'}. {showing}")
+        local = now + IST_OFFSET
+        minute_of_day = local.hour * 60 + local.minute
+        if last_push and local.weekday() != 6 and STOCK_SHOP_OPENS_MINUTE <= minute_of_day < STOCK_SHOP_CLOSES_MINUTE:
+            opened = (datetime.combine(local.date(), datetime.min.time()) + timedelta(minutes=STOCK_SHOP_OPENS_MINUTE) - IST_OFFSET).replace(tzinfo=timezone.utc)
+            silent = (now - max(last_push, opened)).total_seconds() / 60
+            if silent > STOCK_PUSH_SILENT_MINUTES:
+                lines.append(f"No stock update has arrived from the shop for {int(silent)} minutes (the last one came at {ist_text(last_push)}). "
+                             "Check that the shop PC and Tally are on.")
+        return lines
+    except Exception:
+        return []
+
+
 def _validate_intake_payload(payload):
     """Checks a pushed payload and returns (clean, error). `clean` holds the three lists with every quantity a
     plain int (Tally data passes through JSON, so 3.0 is accepted as 3); `error` is a short sentence that names
@@ -7413,7 +7480,9 @@ def stock_mgmt_data():
                 if tab == "ordered":
                     return _stock_tab_ordered(conn, params["page"])
                 return _stock_tab_slow(conn, params["days"], params["q"], params["page"], params["sort"], params["min_qty"])
-        return jsonify(_stock_mgmt_cached(key, compute))
+        payload = _stock_mgmt_cached(key, compute)
+        warnings = _stock_push_warning_lines()          # not cached: it depends on the time
+        return jsonify(dict(payload, push_warnings=warnings) if warnings else payload)
     except Exception as exc:
         return _stock_mgmt_failure(exc)
 
@@ -8392,24 +8461,28 @@ def intake_sync_data():
     if not provided_token or not hmac.compare_digest(provided_token, expected_token):
         return jsonify({"error": "Invalid or missing intake token."}), 403
 
+    def refused_400(message):
+        _stock_push_note("refused", 400, message)
+        return jsonify({"error": message}), 400
+
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
-        return jsonify({"error": "Request body must be a JSON object."}), 400
+        return refused_400("Request body must be a JSON object.")
 
     car_master = payload.get("car_master")
     main_hierarchy = payload.get("main_hierarchy")
     item_stock = payload.get("item_stock")
 
     if not isinstance(car_master, list) or not all(isinstance(name, str) for name in car_master):
-        return jsonify({"error": "car_master must be a list of strings."}), 400
+        return refused_400("car_master must be a list of strings.")
     if not isinstance(main_hierarchy, list) or not all(
         isinstance(row, dict) and "item_name" in row for row in main_hierarchy
     ):
-        return jsonify({"error": "main_hierarchy must be a list of objects each containing at least 'item_name'."}), 400
+        return refused_400("main_hierarchy must be a list of objects each containing at least 'item_name'.")
     if not isinstance(item_stock, list) or not all(
         isinstance(row, dict) and "item_name" in row and "qty" in row for row in item_stock
     ):
-        return jsonify({"error": "item_stock must be a list of objects each containing 'item_name' and 'qty'."}), 400
+        return refused_400("item_stock must be a list of objects each containing 'item_name' and 'qty'.")
 
     clean, error = _validate_intake_payload(payload)
     if error is None:
@@ -8417,6 +8490,7 @@ def intake_sync_data():
     if error is not None:
         logger.warning("Cloud intake: push refused (%s); pushed %d cars, %d hierarchy rows, %d stock rows; serving %d cars",
                        error, len(car_master), len(main_hierarchy), len(item_stock), len(CAR_GROUPS))
+        _stock_push_note("refused", 422, error)
         return jsonify({"error": error, "refused": True}), 422
     car_master, main_hierarchy, item_stock = clean["car_master"], clean["main_hierarchy"], clean["item_stock"]
 
@@ -8432,6 +8506,7 @@ def intake_sync_data():
     # rather than holding a server thread indefinitely.
     if not _INTAKE_APPLY_LOCK.acquire(timeout=_INTAKE_LOCK_TIMEOUT_SECONDS):
         logger.warning("Cloud intake: another push is still being applied; rejecting this one with 503")
+        _stock_push_note("arrived")
         return jsonify({"error": "Another push is still being applied. Retry shortly."}), 503
     try:
         with _VERSION_LOCK:
@@ -8448,6 +8523,7 @@ def intake_sync_data():
                 load_data(refresh_first=False)
         except Exception:
             logger.exception("Cloud intake sync_data failed to apply pushed data")
+            _stock_push_note("arrived")
             return jsonify({"error": "Failed to apply pushed data. See the server log."}), 500
         finally:
             with _VERSION_LOCK:
@@ -8469,6 +8545,7 @@ def intake_sync_data():
     FEEDER_LAST_SEEN_AT = datetime.now()
     _persist_feeder_last_seen(FEEDER_LAST_SEEN_AT)
     _remember_shop_status(request.headers.get(shop_status.HEADER))
+    _stock_push_note("accepted")
 
     logger.info(
         "Cloud intake: received and applied pushed data (%d cars, %d hierarchy rows, %d stock rows)",
@@ -9093,6 +9170,7 @@ FEEDER_STALE_WARNING_SECONDS = 900  # 15 minutes
 def system_feeder_status():
     """Cloud-mode-only: when this instance last received a successful push
     from the feeder machine at /admin/intake/sync_data. See FEEDER_LAST_SEEN_AT."""
+    stock_warnings = _stock_push_warning_lines()
     if FEEDER_LAST_SEEN_AT is None:
         return jsonify({
             "configured": bool(Config.INTAKE_SYNC_TOKEN),
@@ -9100,6 +9178,7 @@ def system_feeder_status():
             "last_seen_formatted": None,
             "seconds_ago": None,
             "stale": None,
+            "stock_warnings": stock_warnings,
         })
 
     seconds_ago = (datetime.now() - FEEDER_LAST_SEEN_AT).total_seconds()
@@ -9109,6 +9188,7 @@ def system_feeder_status():
         "last_seen_formatted": _format_ist(FEEDER_LAST_SEEN_AT),
         "seconds_ago": round(seconds_ago, 1),
         "stale": seconds_ago > FEEDER_STALE_WARNING_SECONDS,
+        "stock_warnings": stock_warnings,
     })
 
 

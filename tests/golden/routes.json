@@ -56,9 +56,9 @@
   "type": "application/json"
  },
  "admin_locked GET /admin/stock_mgmt": {
-  "body": "3c248c38ac",
+  "body": "54b6d03d5a",
   "cache": "",
-  "len": 81534,
+  "len": 84954,
   "location": "",
   "status": 200,
   "type": "text/html"
@@ -1000,9 +1000,9 @@
   "type": "application/json"
  },
  "admin_unlocked GET /admin/stock_mgmt": {
-  "body": "3c248c38ac",
+  "body": "54b6d03d5a",
   "cache": "",
-  "len": 81534,
+  "len": 84954,
   "location": "",
   "status": 200,
   "type": "text/html"
@@ -1032,9 +1032,9 @@
   "type": "application/json"
  },
  "admin_unlocked GET /admin/system": {
-  "body": "2cb520b3a7",
+  "body": "74cd2833d6",
   "cache": "",
-  "len": 52550,
+  "len": 53067,
   "location": "",
   "status": 200,
   "type": "text/html"
@@ -1104,9 +1104,9 @@
   "type": "application/json"
  },
  "admin_unlocked GET /admin/system/feeder_status": {
-  "body": "f13a298dcb",
+  "body": "c0f29bf509",
   "cache": "no-store",
-  "len": 114,
+  "len": 136,
   "location": "",
   "status": 200,
   "type": "application/json"

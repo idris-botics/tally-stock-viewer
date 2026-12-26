@@ -219,6 +219,7 @@
         </div>
     </div>
     <div id="msg" class="notice no-print" role="status" aria-live="polite"></div>
+    <div id="stockPushAlert" class="notice error no-print" role="alert" style="display:none;position:static;margin:6px 0"></div>
     <div class="tabs no-print" role="tablist" id="tabs" aria-label="Stock Management sections">
         <button type="button" role="tab" data-tab="needs" title="Needs restocking: designs that are sold out, down to their last piece, or in cars with few designs left">Needs restocking <span class="count" data-count="needs"></span></button>
         <button type="button" role="tab" data-tab="order" title="Order list: what you plan to buy. Copy it to WhatsApp, print it or mark it as ordered">Order list <span class="count" data-count="order"></span></button>
@@ -304,9 +305,16 @@
         node.textContent = value ? String(value) : "";
         node.className = "count" + (hot ? " hot" : "");
     }
+    // The red line when the shop's stock updates are refused or have stopped arriving (the answer carries push_warnings only then).
+    function showPushWarnings(lines) {
+        var box = document.getElementById("stockPushAlert");
+        box.replaceChildren.apply(box, (lines || []).map(function (line) { return el("div", { text: line }); }));
+        box.style.display = lines && lines.length ? "block" : "none";
+    }
     async function refreshCounts() {
         try {
             var parts = await Promise.all([getData({ tab: "needs", section: "first" }), getData({ tab: "order" }), getData({ tab: "ordered" })]);
+            showPushWarnings(parts[0].push_warnings);
             setCount("needs", parts[0].totals.first, parts[0].totals.first > 0);
             orderCount = parts[1].total_items;
             setCount("order", orderCount, false);

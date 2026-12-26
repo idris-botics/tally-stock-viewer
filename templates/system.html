@@ -393,6 +393,7 @@
     <div class="panel">
         <h2>Feeder <span class="badge muted" id="feederBadge">Checking...</span></h2>
         <p class="muted">The feeder machine is the only thing that talks to Tally in this two-tier setup; it pushes fresh stock data here every few minutes. This is the one link in the system with no other monitoring, so if it silently dies, this is where that would first show up.</p>
+        <div id="stockPushAlert" class="notice error" role="alert" style="display:none;margin:8px 0"></div>
         <table class="kv-table">
             <tr><td>Feeder last seen</td><td id="feederLastSeen">Checking...</td></tr>
         </table>
@@ -1259,6 +1260,10 @@ async function loadFeederStatus() {
     const lastSeenEl = document.getElementById("feederLastSeen");
     try {
         const data = await fetchJson("/admin/system/feeder_status");
+        // the red line when the shop's stock updates are refused or have stopped arriving (stock_warnings: [] when all is well)
+        const alertBox = document.getElementById("stockPushAlert");
+        alertBox.replaceChildren(...(data.stock_warnings || []).map((line) => { const row = document.createElement("div"); row.textContent = line; return row; }));
+        alertBox.style.display = (data.stock_warnings || []).length ? "block" : "none";
         if (!data.configured) {
             setBadge(badge, "Not configured", "muted");
             lastSeenEl.textContent = "INTAKE_SYNC_TOKEN is not set -- the feeder has nowhere to push to.";
