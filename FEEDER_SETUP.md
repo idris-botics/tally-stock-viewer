@@ -79,6 +79,11 @@ FEEDER_FULL_REFRESH_HOURS=6
 - `TALLY_EXPORT_INTERVAL` - seconds between stock updates
 - `FEEDER_FULL_REFRESH_HOURS` - how often the car list and hierarchy are re-read too
   (new cars / new items). Stock quantities always update at the shorter interval.
+- Empty answers from Tally (it is still opening the company) are never believed: at startup the feeder waits up to
+  `FEEDER_TALLY_WAIT_SECONDS` (default 300) for a company and stock items; a car list or hierarchy that is empty or under half of the
+  last good one is not saved (the log says `keeping the last good car list`), the full refresh is tried again after 5, 10, 20, 40, then
+  every 60 minutes (`FEEDER_EARLY_RETRY_MINUTES`, default `5,10,20,40,60`); an empty car list is never pushed; and when the website
+  refuses a push because of those lists the feeder reloads them (`Website refused the push (...); reloading the lists from Tally`).
 
 `MACHINE_ROLE=feeder` marks this PC as feeder-only: `serve.py`, `launcher.pyw`,
 `relaunch_helper.py`, `python app.py` and `update_app.bat` / `first_time_setup.bat` all refuse to

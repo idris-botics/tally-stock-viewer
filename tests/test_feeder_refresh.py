@@ -27,6 +27,10 @@ class Rig:
         self.fail_all = False        # Tally answers every request with an error
         self.fail_hierarchy = False  # ... only the master/hierarchy requests (stock still works)
         self.intake_status = 200     # what the mock intake answers to a push
+        self.intake_body = b'{"ok": true}'
+        self.answer_company = False  # answer the company-name and "ready" requests (the feeder's startup wait); off = an error, as before
+        self.no_company = False      # ... with no company open
+        self.no_ready_items = False  # ... and no stock items yet
         self.requests = []           # (time, kind)
         self.pushes = []             # (time, body)
         self.push_headers = []
@@ -43,7 +47,7 @@ class Rig:
             def do_POST(self):
                 rig.push_headers.append(dict(self.headers))
                 rig.pushes.append((time.time(), json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))))
-                out = b'{"ok": true}'; self.send_response(rig.intake_status); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+                out = rig.intake_body; self.send_response(rig.intake_status); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
             def log_message(self, *a): pass
 
         tp, ip = free_port(), free_port()
@@ -62,6 +66,13 @@ class Rig:
         every = [(n, q) for k in self.items.values() for n, q in k]
         if self.fail_all or (self.fail_hierarchy and ("List of Stock Groups" in b or "List of Stock Items with Parent" in b or "Stock Summary" in b)):
             self.requests.append((time.time(), "error")); return "<ENVELOPE><LINEERROR>boom</LINEERROR></ENVELOPE>"
+        if self.answer_company and "<ID>Sales Sync Company</ID>" in b:
+            self.requests.append((time.time(), "company"))
+            name = "" if self.no_company else "Test Co"
+            return f"<ENVELOPE><BODY><DATA><COLLECTION><COMPANY><SALESSYNCCURRENT>{name}</SALESSYNCCURRENT></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>"
+        if self.answer_company and "Feeder Ready Probe" in b:
+            self.requests.append((time.time(), "ready"))
+            return "<ENVELOPE><BODY><DATA><COLLECTION>" + ("" if self.no_ready_items else "".join(f'<STOCKITEM NAME="{n}"/>' for n, _ in every[:1])) + "</COLLECTION></DATA></BODY></ENVELOPE>"
         if "List of Stock Groups" in b:
             self.requests.append((time.time(), "cars"))
             return "<ENVELOPE><BODY><DATA><COLLECTION>" + "".join(f'<STOCKGROUP NAME="{c}"/>' for c in self.cars) + "</COLLECTION></DATA></BODY></ENVELOPE>"

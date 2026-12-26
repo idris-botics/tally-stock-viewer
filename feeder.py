@@ -18,6 +18,12 @@ stock) on startup, then a stock export every TALLY_EXPORT_INTERVAL seconds
 admin clicks Full Refresh; nobody can click that here, so this also repeats it
 every FEEDER_FULL_REFRESH_HOURS (default 6) so new cars/items reach the cloud.
 
+Empty answers: Tally that is still opening the company answers the car list and the item master with EMPTY lists. Before the
+startup refresh the feeder waits (FEEDER_TALLY_WAIT_SECONDS, default 300) until Tally has a company and stock items; an empty
+or collapsed list (under half of the last good one) never replaces the saved car list or hierarchy, the next full refresh is
+tried again after 5, 10, 20, 40, then every 60 minutes until the lists are sane; an empty car list is never pushed; and a push
+the website refused because of the lists makes the feeder reload them (feeder_schedule.py holds those rules).
+
 New items: the stock export silently drops in-stock items that are not in the
 hierarchy yet. When one shows up (a name that was not already unmatched after the
 last refresh) the feeder runs a full refresh right away, at most once per
@@ -38,6 +44,8 @@ just logs and retries next cycle. Run it forever under Windows Task Scheduler
 import os
 import sys
 import time
+
+import feeder_schedule
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # The site's cache files use paths relative to the project folder.
@@ -61,11 +69,82 @@ NEW_ITEM_MAX_GAP_SECONDS = 3600
 SLOW_REFRESH_SECONDS = float(os.environ.get("FEEDER_SLOW_REFRESH_SECONDS", "300"))
 REFRESH_FLAG = os.path.join(BASE_DIR, "refresh_now.flag")
 FLAG_POLL_SECONDS = 2
+TALLY_WAIT_SECONDS = float(os.environ.get("FEEDER_TALLY_WAIT_SECONDS", str(feeder_schedule.READY_WAIT_SECONDS)))
+TALLY_WAIT_STEP_SECONDS = float(os.environ.get("FEEDER_TALLY_WAIT_STEP_SECONDS", str(feeder_schedule.READY_STEP_SECONDS)))
+EARLY_RETRY_STEPS = feeder_schedule.parse_minutes(os.environ.get("FEEDER_EARLY_RETRY_MINUTES", ""))
+
+_plan = feeder_schedule.RefreshPlan(FULL_REFRESH_INTERVAL_SECONDS, steps=EARLY_RETRY_STEPS)
+_last_refresh = {"sane": True, "notes": []}      # what the latest full refresh found: did a guard keep an old list?
 
 
 def push_to_cloud():
-    """The site's own push (never raises; logs its own success/failure)."""
-    site._push_data_to_cloud()
+    """The site's own push (never raises; logs its own success/failure). If the website refused it because of the car or
+    hierarchy lists, the next cycle reloads them from Tally (never in a tight loop: see feeder_schedule.RefusedPushWatch)."""
+    result = site._push_data_to_cloud()
+    try:
+        if isinstance(result, dict) and result.get("sent"):
+            reason = _plan.push_result(result.get("status"), result.get("body"))
+            if reason:
+                logger.warning("Website refused the push (%s); reloading the lists from Tally", reason)
+    except Exception:
+        logger.exception("Could not look at the website's answer to the push")
+    return result
+
+
+def _ready_request():
+    """The lightest stock-item question that proves Tally has loaded its stock: item names only (no balances)."""
+    return '''<ENVELOPE>
+    <HEADER>
+        <VERSION>1</VERSION>
+        <TALLYREQUEST>Export Data</TALLYREQUEST>
+        <TYPE>Collection</TYPE>
+        <ID>Feeder Ready Probe</ID>
+    </HEADER>
+    <BODY>
+        <DESC>
+            <STATICVARIABLES>
+                <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+            </STATICVARIABLES>
+            <TDL>
+                <TDLMESSAGE>
+                    <COLLECTION NAME="Feeder Ready Probe" ISMODIFY="No">
+                        <TYPE>StockItem</TYPE>
+                        <FETCH>NAME</FETCH>
+                    </COLLECTION>
+                </TDLMESSAGE>
+            </TDL>
+        </DESC>
+    </BODY>
+</ENVELOPE>'''.strip()
+
+
+def tally_ready():
+    """True when Tally has a company open (its name answers, non-empty) AND a stock-item request returns at least one item.
+    Export requests only. Raises if Tally cannot be reached (the caller counts that as not ready)."""
+    import tally_sales
+    if not tally_sales.default_reader().company_name():
+        return False
+    text = site._post_tally_with_retry(_ready_request())
+    if "<LINEERROR>" in text or "Unknown Request" in text:
+        return False
+    root = site.ET.fromstring(site._sanitize_tally_xml(text))
+    return root.find(".//COLLECTION/STOCKITEM") is not None
+
+
+def wait_for_tally_at_startup():
+    """Before the startup full refresh: wait (every 15 s, up to 5 minutes) until Tally is ready. If it is not ready by then the
+    refresh runs anyway (the guards protect the saved lists, and the early retries follow). Logs one line. Never raises."""
+    if TALLY_WAIT_SECONDS <= 0:
+        return
+    try:
+        ready, waited = feeder_schedule.wait_until_ready(tally_ready, TALLY_WAIT_SECONDS, TALLY_WAIT_STEP_SECONDS)
+    except Exception as exc:
+        logger.warning("Could not check whether Tally is ready (%s); going on", type(exc).__name__)
+        return
+    if ready:
+        logger.info("Tally ready after %.0f s", waited)
+    else:
+        logger.warning("Tally was not ready after %.0f s; running the startup refresh anyway", waited)
 
 
 def run_full_refresh(reason="timer"):
@@ -75,10 +154,13 @@ def run_full_refresh(reason="timer"):
     each Tally export took; returns the total Tally seconds."""
     logger.info("Full refresh starting: reason=%s", reason)
     started = time.perf_counter()
+    del site.master_guard_events[:]
     try:
         t0 = time.perf_counter()
         car_names = site.fetch_car_master_from_tally()
-        site.save_car_master_to_file(car_names)
+        keep_cars = site.guard_car_master(car_names)          # None = Tally's list is empty or collapsed: the saved one stays
+        if keep_cars is not None:
+            site.save_car_master_to_file(keep_cars)
         t_cars = time.perf_counter() - t0
         t0 = time.perf_counter()
         flat_rows = site.fetch_main_hierarchy_from_tally()
@@ -91,9 +173,11 @@ def run_full_refresh(reason="timer"):
         logger.warning("Full refresh FAILED: reason=%s, after %.1fs of Tally work", reason, time.perf_counter() - started)
         raise
     tally_seconds = time.perf_counter() - started
+    _last_refresh["notes"] = list(site.master_guard_events)
+    _last_refresh["sane"] = not _last_refresh["notes"]
     logger.info(
-        "Full refresh from Tally completed: reason=%s, Tally export %.1fs (car master %.1fs, hierarchy %.1fs, stock %.1fs)",
-        reason, tally_seconds, t_cars, t_hier, t_stock,
+        "Full refresh from Tally completed: reason=%s, Tally export %.1fs (car master %.1fs, hierarchy %.1fs, stock %.1fs)%s",
+        reason, tally_seconds, t_cars, t_hier, t_stock, "" if _last_refresh["sane"] else "; an old list was kept (not sane)",
     )
     push_to_cloud()
     return tally_seconds
@@ -267,8 +351,8 @@ def main():
         Config.TALLY_URL, Config.CLOUD_SYNC_URL, site.ITEM_EXPORT_INTERVAL, FULL_REFRESH_INTERVAL_SECONDS,
     )
 
-    last_full_refresh_ok = None
     watch = NewItemWatch()
+    wait_for_tally_at_startup()
     while True:
         kind, info, home = selected_company()
         if kind == "older":                      # never send an old year's stock: only its history
@@ -277,19 +361,12 @@ def main():
             continue
         _company["warned"] = _company["older"] = None
         flag = _flag_mtime()
-        if last_full_refresh_ok is None:
-            reason = "startup"
-        elif time.monotonic() - last_full_refresh_ok >= FULL_REFRESH_INTERVAL_SECONDS:
-            reason = "timer"
-        elif flag is not None:
-            reason = "manual"
-        else:
-            reason = None
+        reason = _plan.reason(flag is not None)
         cycle_ok = False
         try:
             if reason:
                 run_full_refresh(reason)
-                last_full_refresh_ok = time.monotonic()
+                _plan.refreshed(_last_refresh["sane"])
                 watch.after_full_refresh()
                 _clear_flag(flag)
             else:
@@ -303,7 +380,8 @@ def main():
                         watch.attempt_finished(False, 0)
                         push_to_cloud()   # still send this cycle's normal stock
                     else:
-                        watch.after_full_refresh()   # the 6-hour timer is left as it was
+                        _plan.refreshed(_last_refresh["sane"], resets_timer=False)   # the 6-hour timer is left as it was
+                        watch.after_full_refresh()
                         watch.attempt_finished(True, seconds)
                 else:
                     push_to_cloud()

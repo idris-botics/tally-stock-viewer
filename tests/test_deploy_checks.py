@@ -35,7 +35,7 @@ def free_port():
 def clean_env(**extra):
     env = {k: v for k, v in os.environ.items()
            if k.upper() != "MACHINE_ROLE" and not k.startswith(("GDRIVE", "CLOUD_SYNC", "TEST_")) and k not in support.TEST_ENV}
-    env.update(PYTHONUNBUFFERED="1", **extra)
+    env.update({"PYTHONUNBUFFERED": "1", "FEEDER_TALLY_WAIT_SECONDS": "0", **extra})     # the feeder's startup wait for Tally is tested on its own
     return env
 
 

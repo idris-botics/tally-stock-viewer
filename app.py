@@ -45,6 +45,7 @@ import cloud_backup
 import database as db
 import image_scanner
 import shop_status
+import feeder_schedule
 from api.search import search_bp, set_search_dependencies
 from config import Config
 from tally.sync import fetch_from_tally_with_retry
@@ -2544,6 +2545,48 @@ def _commit_json(temp_path, path, retries=10, retry_delay=0.05):
             time.sleep(retry_delay)
 
 
+# The feeder asks these two questions after it reads a list from Tally: is it believable next to the last good one on disk?
+# A guard that keeps the old list puts a sentence here; the feeder empties it before a refresh and reads it after (see feeder.py).
+master_guard_events = []
+
+
+def _note_master_guard(message):
+    master_guard_events.append(message)
+    logger.warning("%s", message)
+
+
+def _saved_car_count():
+    """How many cars the last good car master (data/car_master.json) holds; 0 when there is none."""
+    try:
+        with open(CAR_MASTER_CACHE_JSON, "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+        return len([name for name in saved if str(name).strip()]) if isinstance(saved, list) else 0
+    except Exception:
+        return 0
+
+
+def _saved_hierarchy_size():
+    """Parents plus items in the last good hierarchy (data/main_hierarchy.json); 0 when there is none."""
+    try:
+        with open(MAIN_HIERARCHY_CACHE_JSON, "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if not isinstance(saved, list):
+            return 0
+        return sum(1 + len(entry.get("children") or []) for entry in saved if isinstance(entry, dict))
+    except Exception:
+        return 0
+
+
+def guard_car_master(car_names):
+    """The car list to save: Tally's answer, or None when it must NOT replace the saved one (it is empty, or under half of the last
+    good list: Tally was most likely still opening the company). With no saved list yet (a first install) the answer is always used."""
+    new, last = len(car_names), _saved_car_count()
+    if feeder_schedule.master_is_sane(new, last):
+        return car_names
+    _note_master_guard(f"Tally returned {new} cars (last good: {last}); keeping the last good car list")
+    return None
+
+
 def save_car_master_to_file(car_names):
     # Cloud mode is JSON-only -- see save_main_hierarchy_to_file()'s comment
     # for why skipping this write is safe (_load_car_groups_from_cache_or_
@@ -2602,6 +2645,7 @@ def fetch_main_hierarchy_from_tally():
     def _fallback_existing(reason: str):
         existing_rows = _read_main_hierarchy_flat_rows()
         if existing_rows:
+            master_guard_events.append(f"{reason} Keeping existing main hierarchy unchanged.")
             logger.warning("%s Keeping existing main hierarchy unchanged.", reason)
             return existing_rows
         raise Exception(reason)
@@ -2736,6 +2780,11 @@ def fetch_main_hierarchy_from_tally():
     if not flat_rows:
         return _fallback_existing("No parent-child hierarchy rows were built from the stock item master collection.")
 
+    new_size = sum(1 for row in flat_rows if str(row.get("item_name") or "").strip())
+    last_size = _saved_hierarchy_size()
+    if not feeder_schedule.master_is_sane(new_size, last_size):
+        return _fallback_existing(f"Tally returned {new_size} hierarchy rows (last good: {last_size}).")
+
     return flat_rows
 
 
@@ -2809,6 +2858,9 @@ def save_main_hierarchy_to_file(flat_rows):
     _atomic_json_write(MAIN_HIERARCHY_CACHE_JSON, structured_rows)
 
 
+_empty_car_list_logged = None       # time.monotonic() of the last "Not pushing: the car list is empty" line (once an hour)
+
+
 def _push_data_to_cloud():
     """Part 3 of cloud-deployment support: if CLOUD_SYNC_URL/CLOUD_SYNC_TOKEN
     are both configured, POSTs the current car master, main hierarchy, and
@@ -2822,17 +2874,28 @@ def _push_data_to_cloud():
     jobs that call this are completely unaffected either way. Meant to be
     run on a background thread (see call sites): never raises, and a
     failed push (network issue, cloud instance down) only logs a warning
-    -- it must never break or delay the local job that triggered it."""
+    -- it must never break or delay the local job that triggered it.
+
+    Returns what the feeder needs to know: {"sent": False, ...} when nothing was sent, else {"sent": True, "status": the HTTP
+    status, "body": the answer as a dict or None}. Other callers ignore it."""
     cloud_url = Config.CLOUD_SYNC_URL
     cloud_token = Config.CLOUD_SYNC_TOKEN
     if not cloud_url or not cloud_token:
-        return
+        return {"sent": False, "why": "not configured"}
 
     try:
         car_names = []
         if os.path.isfile(CAR_MASTER_CACHE_JSON):
             with open(CAR_MASTER_CACHE_JSON, "r", encoding="utf-8") as handle:
                 car_names = json.load(handle)
+        if not car_names:
+            # The website refuses an empty car list anyway; do not even ask. The last good data stays on the site.
+            global _empty_car_list_logged
+            now = time.monotonic()
+            if _empty_car_list_logged is None or now - _empty_car_list_logged >= 3600:
+                _empty_car_list_logged = now
+                logger.warning("Not pushing: the car list is empty; waiting for a good refresh from Tally")
+            return {"sent": False, "why": "car list is empty"}
 
         main_hierarchy_rows = _read_main_hierarchy_flat_rows() or []
 
@@ -2866,8 +2929,14 @@ def _push_data_to_cloud():
                 "Cloud sync push failed: HTTP %s -- %s",
                 response.status_code, response.text[:300],
             )
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        return {"sent": True, "status": response.status_code, "body": body if isinstance(body, dict) else None}
     except Exception:
         logger.exception("Cloud sync push failed")
+        return {"sent": False, "why": "push failed"}
 
 
 def _write_stock_excel(deduped):
