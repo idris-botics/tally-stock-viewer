@@ -73,7 +73,7 @@
 
         /* section switcher: the same pills as Train Matches' queue tabs */
         .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
-        .tabs button { padding: 8px 14px; min-height: 40px; border-radius: 999px; border: 1px solid var(--border); background: #fff; font-size: 13px; font-weight: 700; color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; }
+        .tabs button { padding: 8px 14px; min-height: 44px; border-radius: 999px; border: 1px solid var(--border); background: #fff; font-size: 13px; font-weight: 700; color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; }
         .tabs button:not([aria-selected=true]):hover { background: #f8fafc; color: var(--text); }
         .tabs button[aria-selected=true] { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
         .tabs .count { min-width: 22px; padding: 0 7px; border-radius: 999px; font-size: 12px; line-height: 20px; background: #e8eef7; color: var(--text); text-align: center; }
@@ -122,12 +122,12 @@
         .row.ticked > .name { grid-column: 2 / -1; }
         .row > .headline { margin-top: 0; font-size: 13px; }
         .row .side { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
-        .row .stepper button { width: 36px; font-size: 18px; }
-        .row .stepper input { width: 3em; padding: 6px 2px; }
+        .row .stepper button { width: 44px; font-size: 18px; }
+        .row .stepper input { width: 3.4em; padding: 6px 2px; }
         .row .rowmore { padding: 0 12px 8px 12px; }
         .row + .rowmore { border-top: 0; }
-        button.icon { width: 40px; padding: 0; font-size: 18px; background: #f3f4f6; color: var(--muted); }
-        .plainlink { background: none; border: 0; padding: 0; min-height: 0; padding: 6px 2px; color: var(--accent); text-decoration: underline; font: inherit; cursor: pointer; }
+        button.icon { width: 44px; padding: 0; font-size: 18px; background: #f3f4f6; color: var(--muted); }
+        .plainlink { background: none; border: 0; min-height: 44px; display: inline-flex; align-items: center; padding: 0 8px; margin: -12px -4px; color: var(--accent); text-decoration: underline; font: inherit; cursor: pointer; }
         details.help p { margin: 0; padding: 0 14px 12px; }
         .tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
         .search { display: flex; gap: 8px; flex: 1 1 240px; min-width: 0; }
@@ -162,7 +162,7 @@
         .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
         .actions .grow { flex: 1 1 auto; }
         .stepper { display: inline-flex; align-items: stretch; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: #fff; }
-        .stepper button { width: 40px; padding: 0; border: 0; border-radius: 0; font-size: 18px; font-weight: 400; background: #f8fafc; color: var(--muted); transform: none !important; }
+        .stepper button { width: 44px; padding: 0; border: 0; border-radius: 0; font-size: 18px; font-weight: 400; background: #f8fafc; color: var(--muted); transform: none !important; }
         .stepper button:hover { background: #eef2f7; color: var(--text); }
         .stepper input { width: 4.2em; border: 0; border-radius: 0; text-align: center; font-weight: 700; -moz-appearance: textfield; }
         .stepper input::-webkit-outer-spin-button, .stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }

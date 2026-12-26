@@ -176,28 +176,38 @@ class PhoneUi(unittest.TestCase):
         self.assertIn("Order list", page.locator("#tabs button[aria-selected=true]").inner_text())
         page.locator("#tabs button[data-tab=ordered]").click()
         page.wait_for_selector("#panel .bin")
-        self.assertTrue(page.locator("text=Overdue").count() >= 1)
+        self.assertTrue(page.locator("text=late, expected").count() >= 1)
 
     def test_it_uses_the_site_font_and_colours(self):
         page = self.open("phone-390", "needs")
         self.assertIn("Outfit", page.evaluate("getComputedStyle(document.body).fontFamily"))
-        self.assertEqual(page.evaluate("getComputedStyle(document.querySelector('#tabs button[aria-selected=true]')).backgroundColor"), "rgb(31, 111, 235)")
+        self.assertEqual(page.evaluate("getComputedStyle(document.querySelector('#tabs button[aria-selected=true]')).backgroundColor"), "rgb(29, 78, 216)")
 
     def test_stepper_add_and_remove_work_by_tapping(self):
         page = self.open("phone-390", "needs")
         self.show_sold_out(page)
         page.locator("#panel details.bin > summary").first.click()                  # cars start closed
         first = page.locator("#panel .item", has=page.locator("button:has-text('Add to order list')")).first
-        item = page.locator("#panel .item", has_text=first.locator(".name").inner_text()).first     # pinned by name: its button text changes
+        name = first.locator(".name").inner_text()
+        item = page.locator("#panel .item", has_text=name).first                    # pinned by name: it is rebuilt when it is added
         before = int(item.locator("input[type=number]").input_value())
         item.locator("button[aria-label='One more']").click()
         self.assertEqual(int(item.locator("input[type=number]").input_value()), before + 1)
         item.locator("button:has-text('Add to order list')").click()
         page.wait_for_selector("#msg.success")
-        self.assertIn("✓ On list", item.locator("button.secondary:has-text(\"On list\")").inner_text())
-        item.locator("button:has-text('Remove from list')").click()
-        page.wait_for_function("document.querySelector('#msg').textContent.includes('taken off')")
-        self.assertTrue(item.locator("button:has-text('Add to order list')").is_visible())
+        item = page.locator("#panel .item", has_text=name).first
+        self.assertIn("done", item.get_attribute("class"))                          # greyed and without buttons: it is on the list now
+        self.assertIn("On order list", item.inner_text())
+        self.assertEqual(item.locator("button").count(), 0)
+        with self.db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT qty FROM restock_draft WHERE item_key = ?", (name.upper(),)).fetchone()[0], before + 1)
+        page.locator("#tabs button[data-tab=order]").click()                        # taking it off is done on the Order list tab
+        page.wait_for_selector("#panel .bin")
+        remove = page.locator(f"button[aria-label=\"Remove {name}\"]")
+        remove.click()
+        page.wait_for_function("n => document.querySelectorAll('#panel button[aria-label=\"Remove ' + n + '\"]').length === 0", arg=name)
+        with self.db.get_connection() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM restock_draft WHERE item_key = ?", (name.upper(),)).fetchone())
 
     def test_cars_are_grouped_and_every_control_has_hover_text(self):
         page = self.open("phone-390", "needs")
@@ -246,58 +256,69 @@ class PhoneUi(unittest.TestCase):
         box = page.locator(".search .field input").bounding_box()
         self.assertGreaterEqual(box["height"], 44)
 
-    def test_the_tab_opens_on_order_first_as_one_flat_list(self):
+    def test_the_tab_opens_on_order_first_grouped_by_kind_and_folded(self):
         with self.db.get_connection() as conn:      # a second day of sales for every design: "Order first" needs repeat selling
             conn.execute("INSERT INTO sales_lines SELECT 'f' || voucher_key, date(day, '-1 day'), kind, item_key, item_name, 1 FROM sales_lines")
         self.app_module._stock_mgmt_cache_clear()
         page = self.open("phone-390", "needs")
         self.assertIn("Order first", page.locator(".tile[aria-pressed=true]").inner_text())
-        self.assertEqual(page.locator("#panel details.bin").count(), 0)                  # not grouped: nothing to open first
+        groups = page.locator("#panel details.bin")                                      # grouped by kind of product (seat covers, mats ...), folded
+        self.assertGreaterEqual(groups.count(), 1)
+        self.assertEqual(page.locator("#panel details.bin[open]").count(), 0)
+        self.assertEqual(page.locator("#panel .item").count(), 0)                         # the rows are built only when a group is opened
+        for summary in page.locator("#panel details.bin > summary").all():
+            summary.click()
         rows = page.locator("#panel .item")
         self.assertGreaterEqual(rows.count(), 3)
         self.assertIn("in 90 days", rows.first.inner_text())
-        def sold_figures():
-            return [int(re.search(r"sold (\d+) in 90 days", t).group(1)) for t in page.locator("#panel .item .headline", has_text="in 90 days").all_inner_texts()]
-        self.assertEqual(sold_figures(), sorted(sold_figures(), reverse=True))           # best sellers first
-        top = rows.first.locator(".name").inner_text()
-        with self.db.get_connection() as conn:                                           # once ordered, it goes to the end
+        def sold_figures(group):
+            return [int(re.search(r"sold (\d+) in 90 days", t).group(1)) for t in group.locator(".item .headline", has_text="in 90 days").all_inner_texts()]
+        for group in groups.all():
+            self.assertEqual(sold_figures(group), sorted(sold_figures(group), reverse=True))      # best sellers first inside a group
+        names = page.locator("#panel .item .name").all_inner_texts()
+        done_before = page.locator("#panel .item.done").count()                           # the fixture already has some designs on order
+        top = page.locator("#panel .item:not(.done) .name").first.inner_text()
+        with self.db.get_connection() as conn:                                           # once ordered, it stays where it was, greyed
             conn.execute("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-19T05:00:00')", (top.upper(), top))
         self.app_module._stock_mgmt_cache_clear()
         page.locator("#refreshBtn").click()
-        page.wait_for_function("name => { const r = document.querySelector('#panel .item .name'); return r && r.textContent !== name; }", arg=top)
-        texts = page.locator("#panel .item").all_inner_texts()
-        ordered = ["Ordered" in text for text in texts]
-        self.assertEqual(ordered, sorted(ordered))                                       # every ordered design after every other one
-        self.assertTrue(any(text.startswith(top) and "Ordered" in text for text in texts))
+        page.wait_for_function("document.querySelector('#panel .item.done') !== null")
+        self.assertEqual(page.locator("#panel .item .name").all_inner_texts(), names)    # nothing moved
+        done = page.locator("#panel .item.done")
+        self.assertEqual(done.count(), done_before + 1)
+        mine = page.locator("#panel .item.done", has_text=top)
+        self.assertEqual(mine.count(), 1)
+        self.assertIn("Ordered", mine.inner_text())
+        self.assertEqual(mine.locator("button").count(), 0)                              # no buttons on a design that is already ordered
         page.locator("#help > summary").click()                                          # the explanations live in one closed "How this page works" drawer
         self.assertIn("about five months", page.locator("#againNote").inner_text())       # too little history for "sold again" figures
-        self.assertEqual(page.locator("[data-count=needs]").inner_text(), str(rows.count()))
+        self.assertEqual(page.locator("[data-count=needs]").inner_text(), str(page.locator("#panel .item").count()))       # the tab counts every design in the list, greyed ones too
 
-    def test_a_whole_group_goes_on_the_order_list_after_a_yes(self):
+    def test_a_design_added_from_order_first_is_greyed_in_place_and_counted(self):
         with self.db.get_connection() as conn:
             conn.execute("INSERT INTO sales_lines SELECT 'e' || voucher_key, date(day, '-1 day'), kind, item_key, item_name, 1 FROM sales_lines")
             conn.execute("DELETE FROM restock_draft")
         self.app_module._stock_mgmt_cache_clear()
         page = self.open("phone-390", "needs")
-        headings = page.locator("#panel .firstgroup .heading").all_inner_texts()
-        self.assertTrue(headings[-1].startswith("Already ordered"), headings)
-        group = page.locator("#panel .firstgroup").first
-        waiting = group.locator(".item").count()
-        button = group.locator("button.addgroup")
-        self.assertIn(str(waiting) if waiting > 1 else "this design", button.inner_text())
-        page.once("dialog", lambda dialog: dialog.dismiss())                 # No: nothing happens
-        button.click()
-        page.wait_for_timeout(500)
+        group = page.locator("#panel details.bin").first
+        group.locator("> summary").click()
+        group.locator(".item").first.wait_for()
+        waiting = group.locator(".item:not(.done)").count()                               # some designs may already be ordered, greyed
+        self.assertGreaterEqual(waiting, 2)
+        handled_before = group.locator(".item.done").count()
+        pill = group.locator("summary .pill")
+        self.assertEqual(pill.inner_text(), str(waiting))
+        name = group.locator(".item:not(.done)").first.locator(".name").inner_text()
+        group.locator(".item:not(.done)").first.locator("button:has-text('Add to order list')").click()
+        page.wait_for_selector("#msg.success")
+        item = group.locator(".item", has_text=name)
+        self.assertIn("done", item.get_attribute("class"))                               # greyed, in its place
+        self.assertIn("On order list", item.inner_text())
+        self.assertEqual(item.locator("button").count(), 0)
+        self.assertEqual(pill.inner_text(), str(waiting - 1))                            # how many are still to order
+        self.assertIn("%d already on the list or ordered" % (handled_before + 1), group.locator("> summary").inner_text())
         with self.db.get_connection() as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM restock_draft").fetchone()[0], 0)
-        page.once("dialog", lambda dialog: dialog.accept())
-        button.click()
-        page.wait_for_function("document.querySelector('#msg').textContent.includes('added to the order list')")
-        page.wait_for_timeout(800)
-        self.assertIn("added to the order list", page.inner_text("#msg"))    # the message stays after the list reloads
-        with self.db.get_connection() as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM restock_draft").fetchone()[0], waiting)
-        self.assertIn("All of these are on your order list", page.locator("#panel .firstgroup").first.inner_text())
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM restock_draft").fetchone()[0], 1)
         self.assertEqual(self.problems(page), [])
 
     def test_importing_orders_from_excel_on_a_phone(self):
