@@ -1,8 +1,16 @@
-rem SHOP_UPDATE.bat  version 2026-12-01.1  -  save inside the feeder folder (the one with feeder.py and .env) and double-click
+rem SHOP_UPDATE.bat  version 2026-12-26.1  -  save inside the feeder folder (the one with feeder.py and .env) and double-click
 @echo off
 set "SYS=%SystemRoot%\System32"
 if /i "%~1"=="--run" goto :main
 rem ---- stage 1 (single-line commands only, so it also works when a paste left LF-only line endings) ----
+rem ---- administrator rights: the feeder task runs as administrator, so a normal window can neither see nor restart it. Ask Windows once; "--elevated" marks the second copy so a PC where "net session" never works cannot loop ----
+set "NETX=%SYS%\net.exe" & if defined SHOP_UPDATE_NET set "NETX=%SHOP_UPDATE_NET%"
+set "PSX=%SYS%\WindowsPowerShell\v1.0\powershell.exe" & if defined SHOP_UPDATE_POWERSHELL set "PSX=%SHOP_UPDATE_POWERSHELL%"
+set "ELEV=1" & call "%NETX%" session >nul 2>&1 && set "ELEV="
+if /i "%~1"=="--elevated" set "ELEV="
+if defined ELEV set "SELF=%~f0" & set "SELFARGS=%*" & echo Asking Windows for administrator rights (needed to restart the feeder). Click Yes.& call "%PSX%" -NoProfile -Command "try { Start-Process -FilePath $env:SELF -Verb RunAs -ArgumentList ('--elevated ' + $env:SELFARGS) -ErrorAction Stop; exit 0 } catch { exit 1 }" >nul 2>&1 && set "ELEV=started"
+if "%ELEV%"=="started" exit /b 0
+if defined ELEV echo. & echo   Windows did not give administrator rights, so nothing was changed. & echo   Right-click SHOP_UPDATE.bat and choose Run as administrator. & pause & exit /b 1
 set "LAST=" & for /f "usebackq delims=" %%L in ("%~f0") do set "LAST=%%L"
 if not "%LAST:~0,22%"=="rem END-OF-SHOP-UPDATE" echo The file looks cut off. Copy it again and paste the whole thing.& pause & exit /b 2
 set "RUN=%TEMP%\shop_update_run_%RANDOM%.bat"
@@ -108,14 +116,15 @@ if defined STOPPED (call "%SCHTASKS%" /End /TN "%TASK%" >> "%LOG%" 2>&1 & %SYS%\
 color 4F
 echo. & echo     #####   ###   #####  # & echo     #      #   #    #    # & echo     ####   #####    #    # & echo     #      #   #    #    # & echo     #      #   #  #####  #####
 echo. & echo   WHAT WENT WRONG: %WHY%
-if defined MISSING echo   Scheduled tasks that mention feeder or tally: & type "%NAMES%" & echo   Take a photo and send it to Idris.
+if defined MISSING echo   Scheduled tasks that mention feeder or tally: & type "%NAMES%"
+if defined MISSING echo   Scheduled tasks that run python or point at this folder: & type "%NAMES%2" & echo   Take a photo and send it to Idris.
 if defined MOVED echo   The previous version was put back and the feeder was restarted. Your .env and data are safe.
 if not defined MOVED if defined STOPPED echo   The feeder was restarted on the previous version. Your .env and data are safe.
 if not defined MOVED if not defined STOPPED echo   Nothing was changed.
 if defined BAD echo   BUT: %BAD%. Photograph this and say so.
 echo   WHAT TO DO: take a PHOTO of this whole window, then close it. Do not touch anything else. Details: SHOP_UPDATE_log.txt in this folder.
 if exist "logs\feeder.log" %SYS%\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "Write-Host '--- last lines of logs\feeder.log ---'; Get-Content -Tail 6 'logs\feeder.log'" 2>nul
-del "%NAMES%" >nul 2>&1 & > "%DONE%" echo done
+del "%NAMES%" "%NAMES%2" >nul 2>&1 & > "%DONE%" echo done
 pause
 exit /b 1
 :say
@@ -161,9 +170,13 @@ call "%SCHTASKS%" /Query /V /FO CSV /NH > "%Q%" 2>> "%LOG%"
 >> "%P%" echo %CD%"
 %SYS%\findstr.exe /I /L /G:"%P%" "%Q%" 2>nul | %SYS%\findstr.exe /I /C:"feeder" > "%M%" 2>nul
 for /f "usebackq tokens=2 delims=," %%A in ("%M%") do call :taketask "%%~A"
-type nul > "%NAMES%.t" & if not defined TASK %SYS%\findstr.exe /I /C:"feeder" /C:"tally" "%Q%" > "%M%" 2>nul
+type nul > "%NAMES%.t" & type nul > "%NAMES%.u" & if not defined TASK %SYS%\findstr.exe /I /C:"feeder" /C:"tally" "%Q%" > "%M%" 2>nul
 if not defined TASK for /f "usebackq tokens=2 delims=," %%A in ("%M%") do >> "%NAMES%.t" echo     %%~A
-%SYS%\sort.exe /unique "%NAMES%.t" /o "%NAMES%" & del "%Q%" "%P%" "%M%" "%NAMES%.t" >nul 2>&1
+if not defined TASK > "%P%" echo python
+if not defined TASK >> "%P%" echo %CD%\
+if not defined TASK %SYS%\findstr.exe /I /L /G:"%P%" "%Q%" > "%M%" 2>nul
+if not defined TASK for /f "usebackq tokens=2 delims=," %%A in ("%M%") do >> "%NAMES%.u" echo     %%~A
+%SYS%\sort.exe /unique "%NAMES%.t" /o "%NAMES%" & %SYS%\sort.exe /unique "%NAMES%.u" /o "%NAMES%2" & del "%Q%" "%P%" "%M%" "%NAMES%.t" "%NAMES%.u" >nul 2>&1
 exit /b 0
 :taketask
 if not defined TASK set "TASK=%~1"

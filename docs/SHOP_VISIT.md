@@ -7,7 +7,7 @@ At the end of this visit you should be able to update the shop from home. You do
 - [ ] You made your signing key and **wrote down the fingerprint** ([REMOTE_UPDATE.md](REMOTE_UPDATE.md), "On your laptop").
 - [ ] The new code and `tools/shop/shop_owner.pub` are on GitHub's `main`, and the website deploy shows **Live**.
 - [ ] You sent **release 1** (`tools\shop_release.py new`).
-- [ ] This link shows `version 2026-12-01` in its first line (GitHub can take a few minutes to show a change):
+- [ ] This link shows `version 2026-12-26` in its first line (GitHub can take a few minutes to show a change):
       `https://raw.githubusercontent.com/idris-botics/tally-stock-viewer/main/tools/shop/SHOP_UPDATE.bat`
 - [ ] **Take your laptop**, so you can test a remote update while you are still at the shop.
 - [ ] You know the Windows administrator password of the shop PC (needed for part B).
@@ -15,9 +15,9 @@ At the end of this visit you should be able to update the shop from home. You do
 ## Part A: update the feeder
 
 1. **Copy the updater text.** On the shop PC open the link above in the browser. Click on the page, press **Ctrl+A** (select all), then **Ctrl+C** (copy). Do not "download" or "save page as".
-2. **Paste it into Notepad.** Open **Notepad**, press **Ctrl+V**. The first line should start with `rem SHOP_UPDATE.bat  version 2026-12-01`. Press **Ctrl+End**: the very last line must be `rem END-OF-SHOP-UPDATE`.
+2. **Paste it into Notepad.** Open **Notepad**, press **Ctrl+V**. The first line should start with `rem SHOP_UPDATE.bat  version 2026-12-26`. Press **Ctrl+End**: the very last line must be `rem END-OF-SHOP-UPDATE`.
 3. **Save it in the feeder folder.** File, **Save As**. Open the folder that contains `feeder.py` and `.env` (probably `C:\tally_stock`). Set **Save as type** to **All files**, **File name** to `SHOP_UPDATE.bat` (exactly), and click Save. If Notepad shows an **Encoding** box, choose **UTF-8** or **ANSI**.
-4. **Open Tally with the company loaded**, then double-click `SHOP_UPDATE.bat`. If Tally is closed the window says so and waits; open Tally and then press a key. **Do not close the window and do not click inside it.** It takes 2 to 6 minutes and shows 6 steps.
+4. **Open Tally with the company loaded**, then double-click `SHOP_UPDATE.bat`. **Windows asks "Do you want to allow this app to make changes?": click Yes** (the updater needs administrator rights to find and restart the feeder; a second window opens and does the work). If you click No it stops and changes nothing; then right-click `SHOP_UPDATE.bat` and choose **Run as administrator**. If Tally is closed the window says so and waits; open Tally and then press a key. **Do not close the window and do not click inside it.** It takes 2 to 6 minutes and shows 6 steps.
    If it says **"The file looks cut off. Copy it again and paste the whole thing."**, go back to step 1 (nothing was changed).
 5. **Answer the question**, if it is asked (press `Y` or `N`):
 

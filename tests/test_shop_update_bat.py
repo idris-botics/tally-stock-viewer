@@ -36,6 +36,7 @@ if args[0] == "/Query":
     rows = ['"PC","\\OtherTask","N/A","Ready","x","N/A","0","u","C:\\elsewhere\\run.exe","C:\\elsewhere","x"',
             '"PC","\\Old Tally Task","N/A","Ready","x","N/A","0","u","C:\\elsewhere\\t.exe SECRETARG","C:\\elsewhere","x"',
             '"PC","\\Nightly","N/A","Ready","x","N/A","0","u","C:\\other\\feeder.bat SECRETARG","C:\\other","x"']
+    rows += st.get("extra_rows", [])
     if st["listed"]:
         rows.append('"PC","\\%s","N/A","Ready","x","N/A","0","u","%s\\.venv\\Scripts\\python.exe feeder.py","%s","x"' % (st["task"], folder, folder))
     print("\n".join(rows)); sys.exit(0)
@@ -54,6 +55,11 @@ if args[0] == "/Run":
     sys.exit(0)
 sys.exit(0)
 '''
+FAKE_NET_ADMIN = "@exit /b 0\r\n"         # net session: allowed, so this window is elevated
+FAKE_NET_NOT_ADMIN = "@echo System error 5 has occurred. Access is denied.\r\n@exit /b 2\r\n"
+# the PowerShell relaunch: records the environment the real one reads, then answers like the UAC prompt (answer.txt: "yes" or "no")
+FAKE_POWERSHELL = ('@echo off\r\n(echo SELF=%SELF%& echo ARGS=%SELFARGS%& echo CMDLINE=%*) > "%FAKE_ELEVATE_LOG%"\r\n'
+                   'set /p ANSWER=<"%FAKE_ELEVATE_ANSWER%"\r\nif /i "%ANSWER%"=="yes" exit /b 0\r\nexit /b 1\r\n')
 OLD_FEEDER = "import os, time\nos.makedirs('logs', exist_ok=True)\nf = open('logs/feeder.log', 'a')\nf.write('OLD FEEDER STARTED\\n'); f.flush()\ntime.sleep(3600)\n"
 
 
@@ -133,7 +139,12 @@ class ShopUpdateBat(unittest.TestCase):
         json.dump(state, open(os.path.join(root, "state.json"), "w"))
         open(os.path.join(root, "fake_schtasks.py"), "w").write(FAKE)
         open(os.path.join(root, "schtasks.cmd"), "w").write(f'@"{sys.executable}" "{os.path.join(root, "fake_schtasks.py")}" %*\r\n')
+        open(os.path.join(root, "net.cmd"), "w", newline="").write(FAKE_NET_ADMIN)
+        open(os.path.join(root, "fake_powershell.cmd"), "w", newline="").write(FAKE_POWERSHELL)
+        open(os.path.join(root, "elevate_answer.txt"), "w").write("yes")
         env_vars = clean_env(FAKE_STATE=os.path.join(root, "state.json"), SHOP_UPDATE_SCHTASKS=os.path.join(root, "schtasks.cmd"),
+                             SHOP_UPDATE_NET=os.path.join(root, "net.cmd"), SHOP_UPDATE_POWERSHELL=os.path.join(root, "fake_powershell.cmd"),
+                             FAKE_ELEVATE_LOG=os.path.join(root, "elevate_log.txt"), FAKE_ELEVATE_ANSWER=os.path.join(root, "elevate_answer.txt"),
                              PIP_INDEX_URL="http://127.0.0.1:9/simple", PIP_RETRIES="0", PIP_TIMEOUT="3", PIP_DISABLE_PIP_VERSION_CHECK="1")
         env_vars.pop("PYTHONUNBUFFERED", None)
         return dict(root=root, shop=shop, old=old, new=new, rig=rig, state=state, env=env_vars, silent=silent)
@@ -372,6 +383,84 @@ class ShopUpdateBat(unittest.TestCase):
                 self.assertFalse([d for d in os.listdir(s["shop"]) if d.startswith("SHOP_UPDATE_BACKUP_")])
             with self.subTest(f"{form}: press a key"):
                 self.tally_down_run(form, press_key=True)
+
+    # ---- administrator rights (the feeder task runs elevated, so a normal window cannot see or restart it) ----------------
+    def run_not_admin(self, form, answer, args=(), **opts):
+        """The window is NOT elevated; the fake UAC prompt is answered `answer`. Returns (scenario, exit code, screen)."""
+        s = self.build(**opts); before = self.env_bytes(s)
+        open(os.path.join(s["root"], "net.cmd"), "w", newline="").write(FAKE_NET_NOT_ADMIN)
+        open(os.path.join(s["root"], "elevate_answer.txt"), "w").write(answer)
+        s["before"] = before
+        data = self.bat.replace(b"\n", b"\r\n") if form == "crlf" else self.bat
+        open(os.path.join(s["shop"], "SHOP_UPDATE.bat"), "wb").write(data)
+        r = subprocess.run(["cmd.exe", "/c", os.path.join(s["shop"], "SHOP_UPDATE.bat"), *args], cwd=s["shop"], env=dict(s["env"], SHOP_UPDATE_WAIT_SECONDS="10"),
+                           capture_output=True, input=b"\r\n", timeout=120)
+        return s, r.returncode, (r.stdout + r.stderr).decode("cp437", "replace").replace("\r", "")
+
+    def assert_untouched(self, s):
+        self.assertEqual(git(s["shop"], "rev-parse", "HEAD"), s["old"]); self.assertEqual(self.env_bytes(s), s["before"])
+        self.assertFalse([d for d in os.listdir(s["shop"]) if d.startswith("SHOP_UPDATE_BACKUP_")])
+        self.assertFalse(os.path.exists(os.path.join(s["shop"], "SHOP_UPDATE_log.txt")), "nothing may even be logged before it has the rights")
+        self.assertNotIn("/End", self.calls(s)); self.assertNotIn("/Run", self.calls(s))
+
+    def test_a_normal_window_asks_windows_for_administrator_rights_and_stops_there(self):
+        for form in self.FORMS:
+            with self.subTest(form):
+                s, code, out = self.run_not_admin(form, "yes")
+                self.assertEqual(code, 0, out[-800:])
+                self.assertIn("Asking Windows for administrator rights (needed to restart the feeder). Click Yes.", out)
+                self.assertNotIn("Step 1 of 6", out, "this copy must do nothing else")
+                log = open(os.path.join(s["root"], "elevate_log.txt")).read()
+                self.assertIn("SELF=" + os.path.join(s["shop"], "SHOP_UPDATE.bat"), log, "it relaunches this very file")
+                self.assertIn("--elevated", log, "the relaunched copy is marked, so a PC where 'net session' never works cannot loop")
+                self.assert_untouched(s)
+
+    def test_saying_no_to_the_windows_question_changes_nothing_and_says_what_to_do(self):
+        for form in self.FORMS:
+            with self.subTest(form):
+                s, code, out = self.run_not_admin(form, "no")
+                self.assertEqual(code, 1, out[-800:])
+                self.assertIn("Right-click SHOP_UPDATE.bat and choose Run as administrator", out)
+                self.assertNotIn("Step 1 of 6", out)
+                self.assertNotIn("PASS", out)
+                self.assert_untouched(s)
+
+    def test_the_relaunch_keeps_any_arguments(self):
+        s, code, out = self.run_not_admin("crlf", "yes", args=("first", "second"))
+        self.assertEqual(code, 0, out[-800:])
+        log = open(os.path.join(s["root"], "elevate_log.txt")).read()
+        self.assertIn("ARGS=first second", log)
+
+    def test_an_elevated_window_goes_straight_on(self):
+        s = self.build(env_lines=("MACHINE_ROLE=feeder", "SALES_BACKFILL=off"))        # net session answers "allowed"
+        code, out = self.run_bat(s, "crlf", wait="5")
+        self.assertNotIn("Asking Windows for administrator rights", out)
+        self.assertIn("Step 1 of 6", out)
+        self.assertFalse(os.path.exists(os.path.join(s["root"], "elevate_log.txt")), "no relaunch when it already has the rights")
+
+    def test_the_elevation_lines_are_in_the_file_before_the_update_starts(self):
+        text = self.bat.decode()
+        for needle in ("net.exe", " session", "Start-Process", "-Verb RunAs", "Asking Windows for administrator rights (needed to restart the feeder). Click Yes.",
+                       "Right-click SHOP_UPDATE.bat and choose Run as administrator"):
+            self.assertIn(needle, text)
+        self.assertLess(text.index("Start-Process"), text.index("\n:main\n"), "the check comes before the update itself")
+        self.assertLess(text.index("-Verb RunAs"), text.index("set \"LAST=\""), "...and before the cut-off-paste check")
+
+    def test_task_not_found_also_lists_tasks_that_run_python_or_point_at_this_folder(self):
+        for form in self.FORMS:
+            with self.subTest(form):
+                s = self.build(listed=False)
+                s["state"]["extra_rows"] = [
+                    '"PC","\\Quiet Job","N/A","Ready","x","N/A","0","u","C:\\Tools\\python.exe C:\\jobs\\sync.py SECRETARG","C:\\Tools","x"',
+                    '"PC","\\Whatever","N/A","Ready","x","N/A","0","u","%s\\run_it.bat SECRETARG","%s","x"' % (s["shop"], s["shop"])]
+                json.dump(s["state"], open(os.path.join(s["root"], "state.json"), "w"))
+                code, out = self.run_bat(s, form)
+                self.assertEqual(code, 1); self.assertIn("Could not find a scheduled task", out)
+                self.assertIn("Scheduled tasks that run python or point at this folder:", out)
+                self.assertIn("Quiet Job", out); self.assertIn("Whatever", out)
+                self.assertNotIn("OtherTask", out)
+                for leak in ("SECRETARG", "elsewhere", "sync.py", "run_it.bat"):
+                    self.assertNotIn(leak, out, "names only: no paths or arguments")
 
     def test_task_not_found_lists_only_task_names(self):
         for form in self.FORMS:
