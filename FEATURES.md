@@ -103,6 +103,7 @@ was added between October and December 2026.
 - Orders made on paper or in Excel can be imported (nothing saved until a check screen is confirmed); the shop's own order sheet is understood
 - History: a year or more back, loaded slowly at quiet times, one Tally company per year handled
 - A *Sales data* box shows what has arrived, what was refused, and what the shop PC reports
+- A **learning log** (`stock_learning.py`) quietly notes what the page advised and what the admin did with it (order list changes with the quantity suggested next to the quantity chosen, orders, tab use). A plain-text *Learning report* (link under "How this page works", or `tools/stock_learning_report.py`) joins it with the orders, deliveries and sales that followed, so the lists and suggested quantities can be tuned from real weeks of use
 
 **Usage Charts and the long-term archive**
 - Dealer and admin activity is kept as 90 days of detail plus permanent daily/hourly summaries; whole old months are written, verified and then removed from the database into a separate Google Drive archive folder

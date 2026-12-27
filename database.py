@@ -471,6 +471,7 @@ def init_database():
         _ensure_users_schema(conn)
         _ensure_stock_capture_schema(conn)
         _ensure_stock_mgmt_schema(conn)
+        _ensure_stock_learning_schema(conn)
         _ensure_sales_schema(conn)
         _ensure_purchase_schema(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_created_at ON users(created_at)")
@@ -745,6 +746,46 @@ def _ensure_stock_mgmt_schema(conn):
     # (the number on the site is often changed on the spot while ordering). This is when they said so; empty = still flagged.
     if "diff_ok_at_utc" not in {row[1] for row in conn.execute("PRAGMA table_info(restock_orders)")}:
         conn.execute("ALTER TABLE restock_orders ADD COLUMN diff_ok_at_utc TEXT")
+
+
+def _ensure_stock_learning_schema(conn):
+    """The stock page's learning log (see stock_learning.py): what the page advised and what the admin did with it. New tables only."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stock_advice_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_key TEXT NOT NULL,
+            item_name TEXT,
+            list TEXT NOT NULL,
+            first_seen_utc TEXT NOT NULL,
+            last_seen_utc TEXT NOT NULL,
+            ended_utc TEXT,
+            in_stock_first INTEGER,
+            in_stock_last INTEGER,
+            sold_first INTEGER,
+            sold_last INTEGER,
+            suggested_first INTEGER,
+            suggested_last INTEGER,
+            repeat_90 INTEGER
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_advice_open ON stock_advice_log (ended_utc, item_key, list)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_advice_item ON stock_advice_log (item_key, first_seen_utc)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stock_action_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at_utc TEXT NOT NULL,
+            action TEXT NOT NULL,
+            item_key TEXT,
+            qty INTEGER,
+            detail TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_action_at ON stock_action_log (at_utc)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_action_item ON stock_action_log (item_key, action)")
 
 
 def _ensure_sales_schema(conn):

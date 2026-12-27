@@ -45,6 +45,7 @@ import cloud_backup
 import database as db
 import image_scanner
 import shop_status
+import stock_learning
 import feeder_schedule
 from api.search import search_bp, set_search_dependencies
 from config import Config
@@ -7618,6 +7619,53 @@ def _stock_mgmt_failure(exc):
     return jsonify({"error": "Something went wrong. Please try again."}), 500
 
 
+def _stock_log(action, item_key=None, qty=None, detail=None):
+    """One row in the stock page's learning log (stock_learning.py). It may never break the page: any error is swallowed."""
+    try:
+        with db.get_connection() as conn:
+            stock_learning.log_action(conn, action, item_key, qty, detail, now=_stock_now_utc())
+    except Exception as exc:
+        logger.warning("stock learning log failed (%s)", type(exc).__name__)
+
+
+def _stock_log_adds(action, pairs):
+    """Designs put on the order list: the quantity chosen next to what the page was advising for that design at the time."""
+    try:
+        with db.get_connection() as conn:
+            for key, qty in pairs:
+                context = stock_learning.advice_context(conn, key)
+                detail = {"list": context["list"], "since": context["since"][:10], "suggested": context["suggested"],
+                          "in_stock": context["in_stock"], "sold": context["sold"]} if context else {"list": None}
+                stock_learning.log_action(conn, action, key, qty, detail, now=_stock_now_utc())
+    except Exception as exc:
+        logger.warning("stock learning log failed (%s)", type(exc).__name__)
+
+
+def _stock_learning_after_data(params):
+    """After a data request: note which tab / search was used, and now and then what the Needs lists advise."""
+    try:
+        now = _stock_now_utc()
+        with db.get_connection() as conn:
+            if params["page"] == 1:
+                tab = params["tab"]
+                detail = {"section": params["section"]} if tab == "needs" else (
+                    {"days": params["days"], "sort": params["sort"], "min_qty": params["min_qty"]} if tab == "slow" else {})
+                if params["block"] == "car_items":
+                    detail = {"car": params["car"][:80]}
+                stock_learning.log_view(conn, tab, detail, now=now)
+            if params["q"]:
+                stock_learning.log_search(conn, params["q"], params["tab"], now=now)
+        if params["tab"] == "needs" and stock_learning.snapshot_due():
+            with db.get_connection() as conn:
+                settings = _stock_mgmt_settings(conn)
+                data = _stock_mgmt_cached(("needs_all", get_data_versions()["data_version"]), lambda: _stock_needs_compute(conn, settings))
+                rows = stock_learning.advice_rows(data)
+            with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
+                stock_learning.note_advice(conn, rows, now=now)
+    except Exception as exc:
+        logger.warning("stock learning log failed (%s)", type(exc).__name__)
+
+
 @app.route("/admin/stock_mgmt")
 @admin_required
 def stock_mgmt_page():
@@ -7642,6 +7690,7 @@ def stock_mgmt_data():
                     return _stock_tab_ordered(conn, params["page"])
                 return _stock_tab_slow(conn, params["days"], params["q"], params["page"], params["sort"], params["min_qty"])
         payload = _stock_mgmt_cached(key, compute)
+        _stock_learning_after_data(params)
         warnings = _stock_push_warning_lines()          # not cached: it depends on the time
         return jsonify(dict(payload, push_warnings=warnings) if warnings else payload)
     except Exception as exc:
@@ -7759,6 +7808,18 @@ def _stock_sales_csv(conn):
     return BytesIO(text.getvalue().encode("utf-8-sig"))
 
 
+@app.route("/admin/stock_mgmt/learning_report")
+@admin_required
+def stock_mgmt_learning_report():
+    """Plain-text report of what the page advised and what was done with it (stock_learning.py). Read-only."""
+    try:
+        with db.get_connection() as conn:
+            text = stock_learning.format_report(stock_learning.build_report(conn, _stock_now_utc()))
+        return Response(text + "\n", mimetype="text/plain; charset=utf-8")
+    except Exception as exc:
+        return _stock_mgmt_failure(exc)
+
+
 @app.route("/admin/stock_mgmt/export")
 @admin_required
 def stock_mgmt_export():
@@ -7768,6 +7829,7 @@ def stock_mgmt_export():
         what = request.args.get("what", "order")
         if what not in ("order", "ordered", "template", "sales"):
             raise _StockMgmtError("Unknown export")
+        _stock_log("export", detail={"what": what})
         if what == "sales":
             with db.get_connection() as conn:
                 content = _stock_sales_csv(conn)
@@ -7811,6 +7873,7 @@ def stock_mgmt_settings_save():
                 [(key, str(value)) for key, value in clean.items()])
             settings = _stock_mgmt_settings(conn)
         _stock_mgmt_cache_clear()
+        _stock_log("settings", detail=clean)
         return jsonify({"ok": True, "settings": settings})
     except Exception as exc:
         return _stock_mgmt_failure(exc)
@@ -7867,6 +7930,7 @@ def _stock_draft_add_many(body):
         wanted[_stock_item_key(name)] = (name.strip(), qty)
     now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
     added = 0
+    fresh = []
     with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
         if not all(_stock_item_is_known(conn, key) for key in wanted):
             raise _StockMgmtError("That item is not in the catalogue")
@@ -7874,9 +7938,13 @@ def _stock_draft_add_many(body):
         for key, (name, qty) in wanted.items():
             state = conn.execute("SELECT item_name FROM stock_state WHERE item_key = ?", (key,)).fetchone()
             canonical = catalogue[key][0] if key in catalogue else (state[0] if state else name)
-            added += conn.execute("INSERT OR IGNORE INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, ?, NULL, ?)",
-                                  (key, canonical, qty, now_text)).rowcount
+            inserted = conn.execute("INSERT OR IGNORE INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, ?, NULL, ?)",
+                                    (key, canonical, qty, now_text)).rowcount
+            added += inserted
+            if inserted:
+                fresh.append((key, qty))
     _stock_mgmt_cache_clear()
+    _stock_log_adds("add_many", fresh)
     return {"added": added, "already": len(wanted) - added}
 
 
@@ -7902,6 +7970,7 @@ def stock_mgmt_draft():
                 raise _StockMgmtError(f"Quantity must be a whole number from 1 to {STOCK_MGMT_MAX_QTY}")
         note = _stock_note(body.get("note"))
         now_text = _stock_now_utc().strftime("%Y-%m-%dT%H:%M:%S")
+        learned = None
         with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
             if action == "add":
                 if not _stock_item_is_known(conn, key):
@@ -7916,15 +7985,23 @@ def stock_mgmt_draft():
             elif action == "update":
                 if qty is None and note is None:
                     raise _StockMgmtError("Nothing to change")
-                if conn.execute("SELECT 1 FROM restock_draft WHERE item_key = ?", (key,)).fetchone() is None:
+                before = conn.execute("SELECT qty FROM restock_draft WHERE item_key = ?", (key,)).fetchone()
+                if before is None:
                     raise _StockMgmtError("That item is not on the order list", 404)
                 if qty is not None:
+                    learned = ("update_qty", qty, {"was": before[0]})
                     conn.execute("UPDATE restock_draft SET qty = ? WHERE item_key = ?", (qty, key))
                 if note is not None:
                     conn.execute("UPDATE restock_draft SET note = ? WHERE item_key = ?", (note, key))
             else:
+                before = conn.execute("SELECT qty FROM restock_draft WHERE item_key = ?", (key,)).fetchone()
+                learned = ("remove", before[0] if before else None, None)
                 conn.execute("DELETE FROM restock_draft WHERE item_key = ?", (key,))
         _stock_mgmt_cache_clear()
+        if action == "add":
+            _stock_log_adds("add", [(key, qty)])
+        elif learned:
+            _stock_log(learned[0], key, learned[1], learned[2])
         return jsonify({"ok": True})
     except Exception as exc:
         return _stock_mgmt_failure(exc)
@@ -8091,6 +8168,7 @@ def stock_mgmt_orders():
                     _stock_set_last_action(conn, {"type": "expected", "id": order_id, "prev": previous_expected})
                 result = {}
         _stock_mgmt_cache_clear()
+        _stock_log("order_" + action, detail=dict(result, **({"id": order_id} if order_id else {}), **({"all": True} if body.get("all") is True else {})))
         return jsonify(dict({"ok": True}, **result))
     except Exception as exc:
         return _stock_mgmt_failure(exc)
@@ -8217,6 +8295,7 @@ def stock_mgmt_import():
             with _STOCK_MGMT_WRITE_LOCK, db.get_connection() as conn:
                 result = _stock_import_save(conn, lines)
             _stock_mgmt_cache_clear()
+            _stock_log("order_import", detail=result)
             return jsonify(dict({"ok": True}, **result))
         raise _StockMgmtError("Unknown action")
     except Exception as exc:

@@ -129,6 +129,7 @@
         button.icon { width: 44px; padding: 0; font-size: 18px; background: #f3f4f6; color: var(--muted); }
         .plainlink { background: none; border: 0; min-height: 44px; display: inline-flex; align-items: center; padding: 0 8px; margin: -12px -4px; color: var(--accent); text-decoration: underline; font: inherit; cursor: pointer; }
         details.help p { margin: 0; padding: 0 14px 12px; }
+        details.help a { display: inline-block; padding: 12px 0; }
         .tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
         .search { display: flex; gap: 8px; flex: 1 1 240px; min-width: 0; }
         .search .field { position: relative; flex: 1 1 auto; min-width: 0; }
@@ -648,7 +649,8 @@
             el("p", { text: "Order first is the short list: designs that sold " + settings.first_min_sold + " or more in the last 90 days, on at least 2 different days, and have 1 or none left. In each group, the ones most likely to be bought again come first. Ones you have already ordered are at the end." }),
             el("p", { text: "Sold out lists every design that is not in stock but sold recently, under its car. Last piece lists designs with one piece left that keep selling. Cars running thin lists cars where only a small share of their designs is in stock." }),
             el("p", { text: "A suggested order never takes a design above the most pieces you keep. Nothing is sent to anyone until you copy the order list yourself." }),
-            el("div", { id: "againNote" }, againParts)]);
+            el("div", { id: "againNote" }, againParts),
+            el("p", {}, [el("a", { href: "/admin/stock_mgmt/learning_report", target: "_blank", rel: "noopener", text: "Learning report: what this page advised, what was done with it, and what happened after" })])]);
         panel.replaceChildren.apply(panel, [tiles, el("div", { class: "tools" }, [search]), list, moreButton2,
             el("p", { class: "fineprint", text: "A guide from your sales, not a promise. It cannot know about seasons or one-off orders. Always check before you order." }),
             help, settingsBox].filter(Boolean));

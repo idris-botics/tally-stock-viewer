@@ -17,6 +17,7 @@ MATRIX = {
     "/admin/stock_mgmt": (401, 403, 200),
     "/admin/stock_mgmt/data": (401, 403, 400),                # 400: no view asked for
     "/admin/stock_mgmt/export": (401, 403, 200),
+    "/admin/stock_mgmt/learning_report": (401, 403, 200),
     "/admin/stock_mgmt/sales_status": (401, 403, 200),
     "/admin/system": (401, 403, 200),
     "/admin/system/authorize-device": (401, 403, 403),        # 403: no pairing token in the request
