@@ -196,12 +196,12 @@ class SoldOut(V2Base):
         self.event(a(1), 2, 0, 60)
         self.assertEqual(sorted(self.names(self.get("sold"))), sorted([a(1), self.item("CARB", 1)]))
 
-    def test_an_open_order_shows_its_badge_and_the_row_stays(self):
+    def test_an_ordered_design_is_not_listed_and_is_counted(self):
         a1 = self.item("CARA", 1)
         self.sale(a1, 2, 10)
         self.sql("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-17T05:00:00')", (a1.upper(), a1))
-        row = self.get("sold")["rows"][0]
-        self.assertEqual(row["open_order"]["ordered_on"], "2026-03-17")
+        answer = self.get("sold")
+        self.assertEqual((answer["rows"], answer["ordered_hidden"]), ([], 1))
 
     def test_search_and_the_car_filter(self):
         self.sale(self.item("CARA", 1), 2, 10); self.sale(self.item("CARB", 1), 2, 10)
@@ -209,7 +209,18 @@ class SoldOut(V2Base):
         self.assertEqual(self.names(self.get("sold", q="item 001")), [self.item("CARA", 1), self.item("CARB", 1)])
         self.assertEqual(self.get("sold", q="nothing like this")["rows"], [])
 
+    def test_a_search_needs_every_word_but_not_side_by_side(self):
+        single, double = "CARENS(2022) BLACK 7'D MAT", "CARENS (2022) BLACK+BLACK 7'D MAT"
+        self.sale(single, 2, 10); self.sale(double, 2, 10); self.sale("CARENS(2022) TAN 7'D MAT", 2, 10)
+        find = lambda q: sorted(self.names(self.get("sold", q=q)))
+        self.assertEqual(find("carens black"), sorted([single, double]))
+        self.assertEqual(find("black  carens 7d"), sorted([single, double]))                      # any order, 7d is 7'D
+        self.assertEqual(find("carens black+black"), [double])                                    # two different designs
+        self.assertEqual(find("carens black + black"), [double])
+        self.assertEqual(find("carens red"), [])
+
     def test_totals_for_the_three_sections_come_with_every_answer(self):
+        self.setting(show_last_piece=1)
         self.sale(self.item("CARA", 1), 2, 10)
         self.in_stock(self.item("CARA", 2), 1); self.sale(self.item("CARA", 2), 3, 20)
         totals = self.get("sold")["totals"]
@@ -288,6 +299,10 @@ class SuggestedQuantity(V2Base):
 
 
 class LastPiece(V2Base):
+    def setUp(self):
+        super().setUp()
+        self.setting(show_last_piece=1)                                 # off unless the shop asks for it
+
     def test_qty_one_with_enough_recent_sales_is_listed(self):
         a = lambda n: self.item("CARA", n)
         self.in_stock(a(1), 1); self.sale(a(1), 2, 100)                 # exactly the default minimum of 2
@@ -396,7 +411,7 @@ class ThinCars(V2Base):
 class Settings(V2Base):
     def test_defaults(self):
         self.assertEqual(self.get("sold")["settings"], {"keep_max": 3, "first_min_sold": 3, "min_sold": 1, "window_days": 90, "last_piece_min_sold": 2,
-                                                       "thin_ratio_percent": 50, "thin_min_designs": 4, "show_last_piece": 1,
+                                                       "thin_ratio_percent": 50, "thin_min_designs": 4, "show_last_piece": 0,
                                                        "include_admin": 1})
 
     def test_valid_values_are_saved_and_returned(self):

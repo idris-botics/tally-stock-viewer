@@ -55,6 +55,7 @@ It runs on a scratch copy of the code and uses only pretend Tally, Drive and web
 | `tools/shop/`, `tools/shop_release.py` | Updating the shop PC (by hand and remotely) |
 | `cloud_backup.py`, `activity_*.py` | Google Drive backup and the usage archive |
 | `stock_learning.py`, `tools/stock_learning_report.py` | The stock page's learning log and its report |
+| `stock_policy.py`, `tools/stock_policy_train.py` | "Order now / worth ordering / can wait", and learning it again from a database copy |
 | `tests/` | The automated tests and their snapshots (`tests/golden/`) |
 | `data/`, `logs/`, `.env` | **Never in git.** The database, photos, caches, logs and secrets of one particular installation |
 

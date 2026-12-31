@@ -30,7 +30,7 @@ class OrderFirst(V2Base):
         self.assertEqual([(r["in_stock"], r["sold"], r["window_days"]) for r in data["rows"]], [(0, 3, 90), (1, 3, 90)])
         self.assertEqual(data["totals"]["first"], 2)
 
-    def test_best_sellers_first_across_cars_and_ordered_ones_keep_their_place(self):
+    def test_best_sellers_first_across_cars_and_ordered_ones_are_left_out(self):
         self.repeat(self.a(1), 12, 10)
         self.repeat(self.a(2), 4, 10)
         self.repeat(self.a(1, "CARB"), 8, 10)
@@ -40,9 +40,8 @@ class OrderFirst(V2Base):
                  (self.a(1).upper(), self.a(1)))
         self.app_module._stock_mgmt_cache_clear()
         rows = self.get("first")["rows"]
-        self.assertEqual([r["item_name"] for r in rows], [self.a(1), self.a(1, "CARB"), self.a(2, "CARB"), self.a(2)])     # the page greys it in place
-        self.assertIsNotNone(rows[0]["open_order"])
-        self.assertEqual([r["car"] for r in rows], ["CARA", "CARB", "CARB", "CARA"])
+        self.assertEqual([r["item_name"] for r in rows], [self.a(1, "CARB"), self.a(2, "CARB"), self.a(2)])
+        self.assertEqual([r["car"] for r in rows], ["CARB", "CARB", "CARA"])
 
     def test_each_design_says_what_kind_of_product_it_is(self):
         kind = self.app_module._stock_kind
@@ -79,6 +78,7 @@ class OrderFirst(V2Base):
         self.assertEqual([r["item_name"] for r in rows], [self.a(1), self.a(2)])  # the page groups by units, so the 10+ group stays first
 
     def test_one_big_bill_is_not_steady_selling(self):
+        self.setting(show_last_piece=1)
         self.sale(self.a(1), 40, 10)                                             # all on one day
         self.in_stock(self.a(2), 1); self.sale(self.a(2), 40, 10); self.sale(self.a(2), 40, 10)      # two bills, same day
         self.repeat(self.a(3), 3, 10)

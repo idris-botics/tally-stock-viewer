@@ -472,6 +472,7 @@ def init_database():
         _ensure_stock_capture_schema(conn)
         _ensure_stock_mgmt_schema(conn)
         _ensure_stock_learning_schema(conn)
+        _ensure_stock_aside_schema(conn)
         _ensure_sales_schema(conn)
         _ensure_purchase_schema(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_created_at ON users(created_at)")
@@ -746,6 +747,25 @@ def _ensure_stock_mgmt_schema(conn):
     # (the number on the site is often changed on the spot while ordering). This is when they said so; empty = still flagged.
     if "diff_ok_at_utc" not in {row[1] for row in conn.execute("PRAGMA table_info(restock_orders)")}:
         conn.execute("ALTER TABLE restock_orders ADD COLUMN diff_ok_at_utc TEXT")
+    # An ordered design that is still on the order list is asked about once: the newest order the owner answered
+    # "keep it on the list" for. Empty = not answered yet.
+    if "kept_order_id" not in {row[1] for row in conn.execute("PRAGMA table_info(restock_draft)")}:
+        conn.execute("ALTER TABLE restock_draft ADD COLUMN kept_order_id INTEGER")
+
+
+def _ensure_stock_aside_schema(conn):
+    """Designs the owner set aside with "Not now" on Needs restocking: left off the lists until until_day, then back by themselves."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stock_aside (
+            item_key TEXT PRIMARY KEY,
+            item_name TEXT,
+            reason TEXT NOT NULL,
+            until_day TEXT NOT NULL,
+            at_utc TEXT NOT NULL
+        )
+        """
+    )
 
 
 def _ensure_stock_learning_schema(conn):
@@ -770,6 +790,10 @@ def _ensure_stock_learning_schema(conn):
         )
         """
     )
+    # the chance (percent) the page gave the design when it appeared, and which weights said so: checked against what happened
+    if "chance_first" not in {row[1] for row in conn.execute("PRAGMA table_info(stock_advice_log)")}:
+        conn.execute("ALTER TABLE stock_advice_log ADD COLUMN chance_first INTEGER")
+        conn.execute("ALTER TABLE stock_advice_log ADD COLUMN policy TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_advice_open ON stock_advice_log (ended_utc, item_key, list)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_advice_item ON stock_advice_log (item_key, first_seen_utc)")
     conn.execute(

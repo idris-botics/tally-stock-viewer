@@ -78,8 +78,9 @@ class PhoneUi(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.app_module._stock_mgmt_cache_clear()
         long_names = [f"{car} {n}D MAT PREMIUM SEAT COVER BLACK/RED {n}" for car in ("ALTO K10 (2014-2019) LONG NAME FOR WRAPPING", "SWIFT", "CRETA") for n in range(1, 7)]
+        self.long_names = long_names
         with self.db.get_connection() as conn:
-            for table in ("stock_state", "stock_events", "capture_meta", "restock_draft", "restock_orders", "stock_mgmt_settings", "sales_lines"):
+            for table in ("stock_state", "stock_events", "capture_meta", "restock_draft", "restock_orders", "stock_mgmt_settings", "sales_lines", "purchase_lines", "stock_aside", "stock_action_log"):
                 conn.execute(f"DELETE FROM {table}")
             conn.execute("INSERT INTO capture_meta VALUES ('stock_tracking_started_at_utc', ?)", ((NOW - timedelta(days=12)).strftime("%Y-%m-%dT%H:%M:%S"),))
             for i, name in enumerate(long_names):
@@ -97,7 +98,7 @@ class PhoneUi(unittest.TestCase):
             conn.execute("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc, status, received_at_utc, qty_received) VALUES (?, ?, 6, '2026-03-01T05:00:00', 'received', '2026-03-17T05:00:00', 6)",
                          (long_names[3].upper(), long_names[3]))
             for name, qty in ((long_names[2], 20), (long_names[7], 6), (long_names[12], 3)):
-                conn.execute("INSERT INTO restock_draft VALUES (?, ?, ?, ?, '2026-03-19T05:00:00')", (name.upper(), name, qty, "dark colour" if qty == 6 else None))
+                conn.execute("INSERT INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, ?, ?, '2026-03-19T05:00:00')", (name.upper(), name, qty, "dark colour" if qty == 6 else None))
 
     def open(self, size, tab, scheme="light"):
         width, height = SIZES[size]
@@ -225,10 +226,12 @@ class PhoneUi(unittest.TestCase):
 
     def test_a_search_jumps_to_the_list_that_has_the_matches(self):
         """A design that is only a Last piece must not leave you looking at an empty Sold out list."""
+        with self.db.get_connection() as conn:
+            conn.execute("INSERT INTO stock_mgmt_settings (key, value) VALUES ('show_last_piece', '1')")
         page = self.open("phone-390", "needs")
         self.show_sold_out(page)
         self.assertIn("Sold out", page.locator(".tile[aria-pressed=true]").inner_text())
-        page.fill("input[aria-label=Search]", "ALTO K10 (2014-2019) LONG NAME FOR WRAPPING 1D MAT PREMIUM SEAT COVER BLACK/RED 1")
+        page.fill("input[aria-label=Search]", "SWIFT 1D MAT PREMIUM SEAT COVER BLACK/RED 1")
         page.press("input[aria-label=Search]", "Enter")
         page.wait_for_function("(document.querySelector('.tile[aria-pressed=true]') || {textContent: ''}).textContent.includes('Last piece')")
         self.assertIn("which does", page.locator("#panel .notice.info").inner_text())
@@ -238,6 +241,36 @@ class PhoneUi(unittest.TestCase):
         page.locator(".tile", has_text="Sold out").click()
         page.wait_for_selector("#panel .empty")
         self.assertIn("matches in \u201cLast piece\u201d", page.locator("#panel .empty").inner_text())
+
+    def test_to_replace_shows_what_went_out_and_the_order_list_what_came_in(self):
+        names = [r for r in self.long_names if "SWIFT" in r]
+        with self.db.get_connection() as conn:
+            conn.execute("INSERT INTO sales_lines VALUES ('f0000001', ?, 'sale', 'OLD', 'OLD', 1)", (day(120),))
+            conn.execute("INSERT INTO purchase_lines VALUES ('f0000002', ?, 'purchase', 'OLD', 'OLD', 1)", (day(119),))
+            conn.execute("INSERT INTO purchase_lines VALUES ('f0000003', ?, 'purchase', ?, ?, 90)", (day(0), names[4].upper(), names[4]))     # replaced
+            conn.execute("INSERT INTO stock_events (day_ist, item_key, item_name, qty_before, qty_after, at_utc) SELECT ?, item_key, item_name, 0, qty, '2026-03-19T09:00:00' "
+                         "FROM restock_draft WHERE qty = 6", (day(1),))
+        self.app_module._stock_mgmt_cache_clear()
+        page = self.open("phone-390", "needs")
+        self.assertEqual(page.locator(".tile", has_text="Sold out").count() + page.locator(".tile", has_text="Last piece").count(), 0)
+        page.locator(".tile", has_text="To replace").click()
+        page.wait_for_selector("#replaceLine")
+        self.assertIn("pieces to replace", page.inner_text("#replaceLine"))
+        group = page.locator("#panel details.bin", has_text="SWIFT").first
+        self.assertIn("to replace", group.locator("> summary").inner_text())
+        group.locator("> summary").click()
+        text = group.inner_text()
+        self.assertNotIn(names[4], text)
+        self.assertIn(" to replace.", text)
+        self.assertRegex(text, r"[2-9]\d* left")                                                # still some on the shelf, listed all the same
+        self.assertEqual(self.problems(page), [])
+        self.shot(page, "phone-390-to-replace")
+        page = self.open("phone-390", "order")
+        self.assertIn("came in since you listed it", page.inner_text("#cameIn"))
+        page.locator("#cameIn button").click()
+        page.wait_for_selector("#cameIn", state="detached")
+        self.assertIn("2 items", page.locator("#panel").inner_text())
+        self.assertEqual(self.problems(page), [])
 
     def test_the_search_has_a_clear_button_and_the_old_extras_are_gone(self):
         page = self.open("phone-390", "needs")
@@ -278,18 +311,16 @@ class PhoneUi(unittest.TestCase):
         names = page.locator("#panel .item .name").all_inner_texts()
         done_before = page.locator("#panel .item.done").count()                           # the fixture already has some designs on order
         top = page.locator("#panel .item:not(.done) .name").first.inner_text()
-        with self.db.get_connection() as conn:                                           # once ordered, it stays where it was, greyed
+        with self.db.get_connection() as conn:                                           # once ordered, it leaves the list
             conn.execute("INSERT INTO restock_orders (item_key, item_name, qty_ordered, ordered_at_utc) VALUES (?, ?, 2, '2026-03-19T05:00:00')", (top.upper(), top))
         self.app_module._stock_mgmt_cache_clear()
         page.locator("#refreshBtn").click()
-        page.wait_for_function("document.querySelector('#panel .item.done') !== null")
-        self.assertEqual(page.locator("#panel .item .name").all_inner_texts(), names)    # nothing moved
-        done = page.locator("#panel .item.done")
-        self.assertEqual(done.count(), done_before + 1)
-        mine = page.locator("#panel .item.done", has_text=top)
-        self.assertEqual(mine.count(), 1)
-        self.assertIn("Ordered", mine.inner_text())
-        self.assertEqual(mine.locator("button").count(), 0)                              # no buttons on a design that is already ordered
+        page.wait_for_selector("#orderedHidden")
+        for summary in page.locator("#panel details.bin:not([open]) > summary").all():
+            summary.click()
+        self.assertEqual(sorted(page.locator("#panel .item .name").all_inner_texts()), sorted(n for n in names if n != top))
+        self.assertEqual(page.locator("#panel .item.done").count(), done_before)
+        self.assertIn("already ordered", page.locator("#orderedHidden").inner_text())
         page.locator("#help > summary").click()                                          # the explanations live in one closed "How this page works" drawer
         self.assertIn("about five months", page.locator("#againNote").inner_text())       # too little history for "sold again" figures
         self.assertEqual(page.locator("[data-count=needs]").inner_text(), str(page.locator("#panel .item").count()))       # the tab counts every design in the list, greyed ones too
@@ -320,6 +351,57 @@ class PhoneUi(unittest.TestCase):
         with self.db.get_connection() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM restock_draft").fetchone()[0], 1)
         self.assertEqual(self.problems(page), [])
+
+    def test_order_now_comes_first_with_reasons_and_can_be_added_in_one_tap(self):
+        names = [f"CRETA {n}D MAT PREMIUM SEAT COVER BLACK/RED {n}" for n in (1, 2, 3, 4, 5)]
+        with self.db.get_connection() as conn:
+            for table in ("stock_state", "sales_lines", "restock_draft", "restock_orders"):
+                conn.execute(f"DELETE FROM {table}")
+            for i, name in enumerate(names):
+                for ago in ([361] if i == 0 else []) + (list(range(3, 340, 14)) if i < 3 else [60, 75, 85]):       # three steady sellers, two that slowed
+                    conn.execute("INSERT INTO sales_lines VALUES (?, ?, 'sale', ?, ?, 1)", (f"{i}{ago:07x}", day(ago), name.upper(), name))
+                for ago in range(5, 362, 50) if i < 3 else ():
+                    conn.execute("INSERT INTO purchase_lines VALUES (?, ?, 'purchase', ?, ?, 2)", (f"{i}{ago:07x}", day(ago), name.upper(), name))
+        self.app_module._stock_mgmt_cache_clear()
+        page = self.open("phone-390", "needs")
+        self.assertIn("3 to order now", page.inner_text("#verdictLine"))
+        group = page.locator("#panel details.bin").first
+        self.assertIn("3 to order now", group.locator("> summary").inner_text())
+        group.locator("> summary").click()
+        self.assertEqual([t.split(" (")[0] for t in page.locator(".verdict b").all_inner_texts()], ["Order now", "Can wait"])
+        first = group.locator(".item").first
+        self.assertIn("different days in a year, bought", first.locator(".why").inner_text())
+        self.assertIn("3 to replace.", first.locator(".why").inner_text())
+        self.assertEqual(self.problems(page), [])
+        self.shot(page, "phone-390-order-now")
+        # "Not now", with a reason: it leaves the list, and can be put back
+        aside = first.locator(".name").inner_text()
+        first.locator("button:has-text('Not now')").click()
+        self.assertEqual(self.problems(page), [])
+        first.locator("button:has-text('Have enough')").click()
+        page.wait_for_selector("#asideBox")
+        self.assertIn("2 to order now", page.inner_text("#verdictLine"))
+        page.locator("#asideBox > summary").click()
+        self.assertIn(aside, page.inner_text("#asideBox"))
+        self.assertEqual(self.problems(page), [])
+        page.locator("#asideBox button:has-text('Put back')").click()
+        page.wait_for_function("!document.querySelector('#asideBox')")
+        # a quantity changed by hand is the one that is added
+        first = page.locator("#panel .item").first
+        changed = first.locator(".name").inner_text()
+        first.locator("button[aria-label='One more']").click()
+        page.locator("button.addall").click()
+        page.wait_for_function("document.querySelector('#msg').textContent.includes('3 designs added')")
+        with self.db.get_connection() as conn:
+            self.assertEqual({r[0]: r[1] for r in conn.execute("SELECT item_name, qty FROM restock_draft")}, {n: 4 if n == changed else 3 for n in names[:3]})
+        self.assertFalse(page.locator("button.addall").is_visible())
+        # a customer asked for something nobody has heard of
+        page.fill("input[aria-label=Search]", "zz new model mat")
+        page.press("input[aria-label=Search]", "Enter")
+        page.locator("#askedFor button").click()
+        page.wait_for_function("document.querySelector('#askedFor button').textContent.includes('Noted')")
+        with self.db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM stock_action_log WHERE action = 'asked'").fetchone()[0], 1)
 
     def test_importing_orders_from_excel_on_a_phone(self):
         import io

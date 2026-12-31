@@ -197,9 +197,9 @@ If a golden changes *on purpose*, run `python tests/check_all.py --update`, **re
 
 | Tab | What it shows |
 |---|---|
-| Needs restocking | *Order first* (the short list, shown first), then *Sold out*, *Last piece* and *Cars running thin* (section 14). Each design has **Add to order list** with a suggested quantity. The number on the tab is the length of Order first. |
+| Needs restocking | *Order first* (the short list, shown first), then *To replace* (one out, one in: the complete list) and *Cars running thin* (section 14). Each design has **Add to order list** with a suggested quantity. The number on the tab is the length of Order first. |
 | Order list | What you plan to order, grouped by category. **Copy as text** (for WhatsApp), **Print**, **Download Excel**, **Mark all/ticked as ordered** (with an optional expected date). |
-| Ordered | Open orders with age, expected date and an **Overdue** badge; mark received, cancel, change the date, undo the last action, **Download Excel**. An order is marked **received by itself** when the stock of that item goes up. | Orders made outside the website can be **imported from Excel** (below).
+| Ordered | Open orders with age, expected date and an **Overdue** badge; mark received, cancel, change the date, undo the last action, **Download Excel**. An order is marked **received by itself** when the stock of that item goes up. Orders made outside the website can be **imported from Excel**, and every order's date can be corrected (below). |
 | Slow stock | In stock but nothing sold for 60 or 90 days (from the sales when they reach back that far, otherwise from the stock changes). Shows the number of designs and pieces, split by how long they have waited (2 to 3 months, 3 to 6, over 6; tap to filter); can put the most pieces first and leave out single pieces. A design counts as waiting from its last sale, or from when it last arrived (a purchase, or stock coming back) if that is later. |
 
 **Safety.** A feeder push where 15% or more of the items (and at least 50) disappear at once is treated as a glitch: nothing is recorded, and only if the same picture arrives three pushes in a row (about 9 minutes) is it accepted as the new baseline, without writing sales. A failure while recording history is logged (`Stock capture failed`) and never changes the answer to the feeder or undoes a push.
@@ -208,13 +208,22 @@ If a golden changes *on purpose*, run `python tests/check_all.py --update`, **re
 
 **Order list** shows, beside each quantity, what is in stock now and what sold in 90 days.
 
-**Import from Excel (Ordered tab).** For orders made without this page. The sheet (.xlsx, up to 1.5 MB, 2,000 order lines) needs a heading row with an **Item** column and a **Quantity** column; **Ordered on** (day first; empty means today), **Expected** and **Note** are optional. **Blank sheet** downloads one to fill in, and the site's own two order downloads can be read back. Nothing is saved until the check screen is confirmed:
+**Import from Excel (Ordered tab).** For orders made without this page. The sheet (.xlsx, up to 1.5 MB, 2,000 order lines) needs a heading row with an **Item** column and a **Quantity** column; **Ordered on** (day first; empty means today; the check screen lets you set one date for the whole sheet), **Expected** and **Note** are optional. **Blank sheet** downloads one to fill in, and the site's own two order downloads can be read back. Nothing is saved until the check screen is confirmed:
 
 * a name that matches exactly, or differs only in spaces and punctuation and fits one design, is linked (the second kind says so);
 * any other name is **never** linked by itself, because designs often differ by one colour code: up to three similar designs are offered, or it is kept as written and marked *mark received yourself* (the site cannot see it arrive);
-* a line whose design the purchase records show coming in after the order date is marked "probably arrived" (or "bought N since" when it is less than ordered); a full match starts unticked;
+* a line whose design the purchase records show coming in on or after the order date is marked "probably arrived" (or "bought N since" when it is less than ordered) and offers **record it as received** (ticked); a partial arrival is split into a received part and an open part;
+* a quantity far above what is usually bought, or an order date more than 90 days old, is pointed out;
 * a line whose design already has an open order starts unticked, so importing the same file twice does not double the orders;
-* an imported order behaves like any other (overdue badge, marked received the next time that design's stock goes up, so untick what has already arrived), and **Undo** takes the whole import back.
+* an imported order behaves like any other (overdue badge, marked received the next time that design's stock goes up), and **Undo** takes the whole import back.
+
+**Order date (Ordered tab).** The day an order was placed is often not the day it is typed in. Change it for one order (**⋯ → Ordered on**) or for a whole day's orders (**Change date** beside the date heading). What the shop **bought** on or after that day is then shown on the open order, with **Record N received**; a purchased piece is counted for one order only, oldest first. The page says how far the purchase records reach, so "nothing came" is not read into missing data.
+
+**Late purchase bills.** Bills are often entered in Tally days after the goods came (on 28 to 30 December 2026, 103 lines dated 23 December or earlier arrived). Needs restocking says so when the newest bill is 5 or more days old, because goods not entered yet still look sold out. A received order with no bill dated on or after the order date says *no purchase bill since the order*: the stock may have gone up for an earlier delivery.
+
+**Keep it on the order list?** A design that is ordered and still on the order list is asked about at the top of the Ordered tab: **Remove** (Undo brings it back) or **Keep**. A new order of the same design asks again.
+
+**Ordered designs leave Needs restocking** until the order is received or deleted; the page says how many are left out. A design that is only on the order list stays there, greyed.
 
 **Backups.** All of this lives in tables inside the normal database (`mappings.db`), so the nightly backup and the System panel download include it automatically. Old stock changes are cleaned once a day (after 400 days), sales lines after 1900 days (about five years). The old `car_interest_daily` and `search_miss_daily` tables are no longer written or read and are left in the database, unused.
 
@@ -228,12 +237,23 @@ The shop keeps only 1 to 3 pieces of a design and reorders 1 to 3 at a time, so 
 
 **Needs restocking: the lists** (net sold = units sold minus units returned, never below 0)
 
-- **Order first:** designs with 1 or none in stock that sold at least *Order first: sold at least* units (default 3) in the last 90 days, **on at least 2 different days** (one big bill is not steady selling). One flat list, best sellers first; designs with an open order go to the end. The tab opens on this list; when it is empty it opens on Sold out. Shown in groups (10 or more, 5 to 9, 3 or 4, 2 sold; then those already ordered), each saying once how often designs like that sold again. **Add these to the order list** puts a whole group there after a yes/no question; a design already on the list keeps its quantity and note.
+- **Order first:** designs with 1 or none in stock that sold at least *Order first: sold at least* units (default 3) in the last 90 days, **on at least 2 different days** (one big bill is not steady selling). Grouped by kind of product (seat covers, mats, curtains ...), in folding groups; designs with an open order are not listed. The tab opens on this list; when it is empty it opens on Sold out. 
 
-- **Sold out:** designs not in stock now that sold at least *Sold at least* units in the chosen window (30, 90 or 365 days, default 90), best sellers first, grouped by car (the car with the best seller first). Each row shows how many sold, the last sale, the day it sold out (when stock changes know it) and an *Ordered <date>* badge. With no sales history covering the window, designs whose stock dropped to zero inside it are listed instead; the banner says so.
-- **Last piece:** designs with exactly 1 in stock that sold at least *Last piece: sold at least* units in the last 180 days (default 2). Can be hidden with *Show Last piece*.
+- **To replace: one out, one in.** The complete list: every design that sold in the chosen window (30, 90 or 365 days, default 90) and whose pieces are neither back (purchase records) nor on order, whatever is left on the shelf. Grouped by car, the likeliest to sell first. A design leaves by itself when its goods come in or an order is placed; it returns if more is sold after the order, for those pieces only. An order for fewer than went out is taken as meant. Buying more than went out never hides a later sale. A short delivery leaves the rest; a cancelled order all of it. On 30 December 2026: 748 designs, 1,298 pieces (`_stock_to_replace`).
+- **Sold out** takes its place while the purchase records do not cover the window or are more than 21 days behind the sales: designs not in stock now that sold at least *Sold at least* units in the window, best sellers first. With no sales history covering the window, designs whose stock dropped to zero inside it are listed instead; the banner says so.
+- **Last piece:** designs with exactly 1 in stock that sold at least *Last piece: sold at least* units in the last 180 days (default 2). Off unless *Show Last piece* is ticked in Settings: *To replace* already has every last piece that sold and was not replaced.
 - **Cars running thin:** a car's *active* designs are those in stock now plus those that sold (net above 0) in the last 365 days. A car is thin when it has at least *Thin car: at least this many designs* (default 4) and at most *Thin car: at most this % of designs in stock* (default 50) in stock. Cars dealers opened most in the last 30 days come first, then the cars whose designs that are not in stock sold most in the last 90 days, then the lowest share. *See sold-out designs* lists that car's designs that sold in the last year but are gone.
-- **Suggested quantity** is how many to **order**. **If the purchase records show the shop has bought this design before, it is what the shop usually buys at a time**: the middle of its last three purchases (never above 24; the stock on the shelf is not taken off). On the shop's own April to November 2026 purchases this matched the real purchase 63% of the time (90% within one piece) against 53% (81%) for the older rule, and for designs selling 10 or more in 90 days 42% against 16%. Without purchase history: the usual stock level is the quantity the design last reached when it was restocked (within a year), otherwise a third of its sales in the last 90 days; it is capped at *Most pieces you keep of a design* (default 3), and what is in stock now is taken off. At least 1. You can change the number before adding it to the order list.
+- **Suggested quantity** is how many to **order**: **what is to be replaced (one out, one in), never less**. A design to *order now* (section 16) with 1 or none left gets what the shop usually buys at a time (the middle of its last three purchases) when that is more. Never above 24, at least 1. Checked on 18 past dates of the shop's books, for all designs together, per date:
+
+  | Rule | Pieces short in the next 3 weeks | Pieces unsold after 60 days |
+  |---|---|---|
+  | One out, one in alone | 35 | 1,301 |
+  | The usual quantity alone (the older rule) | 30 | 1,716 |
+  | The larger of the two for every design | 30 | 1,847 |
+  | **Both together, as built** | **30** | **1,309** |
+
+  Without complete purchase records the older rule stays: the usual quantity, else the usual stock level (the last restock within a year, else a third of its sales in 90 days), capped at *Most pieces you keep of a design* (default 3), less what is in stock.
+- **On the order list**, a design whose stock went up after it was listed says *N came in*; when all of it came, one button takes such designs off (Undo brings them back).
 - **"Sold again" figures** (`_stock_sell_again`): worked out from the stored sales. On past dates a week apart (at most 53), designs are grouped by the units they had sold in the 90 days before (1, 2, 3-4, 5-9, 10 or more), and the share of each group that sold again in the following 30 days is shown on the rows, for example "about 4 in 10 like this sold within 30 days". Only dates whose 90 days before and 30 days after lie inside the sales history count; at least 4 dates (about five months of history) and 100 cases per group are needed, and a share is never allowed to fall as sales rise. A design whose 3 or more units all went on one day gets no figure. It describes a group, is not a forecast for one design, and does not know what was in stock on those dates (a design with nothing to sell counts as not sold again). The result is kept until the stored sales change.
 - **Counting only when in stock** (`_stock_bought_since`): once the shop's purchases reach back over the same dates and are as recent as the sales, the stock on each past date is rebuilt (today's stock, less what was bought since, plus what sold since) and a case counts only if the design was in stock. The page then says "when designs like these were in stock". If more than 3% of the rebuilt figures come out negative, the purchases are not trusted and the older way is used. On the shop's April to November 2026 this moved the shares from 14/28/44/65/87% to **29/40/52/71/89%** (0.4% of designs rebuilt below zero): the older way mostly counted designs that had nothing to sell.
 - **Purchases** also give each row its last purchase, and keep a new arrival off Slow stock.
@@ -268,3 +288,23 @@ What the page advises changes every day, so the site now keeps a small log of it
 - **To read it:** open *How this page works* on the Needs restocking tab and tap *Learning report*, or go to `/admin/stock_mgmt/learning_report` (admin only, plain text). It says, for each list, how many advised designs were put on the order list or ordered within 14 days and how fast; whether the ones left alone sold anyway; which orders were for designs the page had not listed; how often the suggested quantity was kept; and how deliveries compared with orders (short or more, days to arrive, on time). Give that text to whoever is tuning the page.
 - **From a database copy:** `python tools/stock_learning_report.py PATH_TO_DB_COPY` prints the same report; it opens the file read-only. Never point it at the live database file of the running site.
 - **What to look for after 3 to 4 weeks:** a list with a low "handled" share (too noisy, raise the minimum sold), designs ordered without advice (the lists miss something), quantities nearly always changed (the suggestion is off), a high share of "not handled but sold" (the page was right and was not followed).
+
+The report also says: whether the **chances** given were right (30 days later), what **customers asked for**, what was **set aside** and whether it sold anyway, and how many days late **purchase bills** reach the site.
+
+## 16. How the page judges what to order
+
+With about a year of sales and purchases stored, each design on *Order first* gets a verdict from three facts: how much it sold lately, on how many different days it sold in a year, and on how many days the shop bought it in a year. **Order now** is a chance of 70% or more of selling within 30 days when on the shelf, **worth ordering** 50 to 69%, **can wait** less. A design below the *sold at least* setting is still listed from 60%, if it sold on 2 or more days. With shorter records, or no purchase for 45 days, the page goes back to its plain rule and shows no verdicts.
+
+**How good it is** (April 2025 to December 2026, weights learned only from the weeks before each period; designs with 1 or none left):
+
+| Verdict | A week | Sold within 30 days | Bought again within 30 days |
+|---|---|---|---|
+| Order now | 41 | 55% | 70% |
+| Worth ordering | 58 | 36% | 45% |
+| Can wait | 13 | 21% | 25% |
+
+For a list of the same length, the share bought again was 55, 55, 62, 57 and 61% in five periods, against 47, 50, 59, 59 and 57% for the plain rule: better in four, worse in one. "Sold" is held down by designs that were never restocked. For designs in stock, a chance of 65 to 85% turned out 6 to 8 points too high on later weeks, the rest within about 4.
+
+- **Not now** on a design: *Have enough* (2 weeks), *Remind me in a month* (30 days), *Stop ordering it* (a year). It is under *Set aside* and can be put back.
+- **A customer asked for this** (under Details of a design that is not in stock, or after a search that finds nothing): counts like one piece sold for 30 days, and lists the design even if it never sold. How much an ask should weigh is a guess until there are enough of them.
+- **Learn it again** every 3 to 6 months: `python tools/stock_policy_train.py PATH_TO_DB_COPY` (read-only; under a minute). Change `WEIGHTS` and `VERSION` in `stock_policy.py` only if the later-weeks figures are better.

@@ -149,6 +149,16 @@ class Names(unittest.TestCase):
         self.assertEqual(self.finder("AB-1").find("!!!"), (None, "none"))
         self.assertEqual(self.finder("AB-1").suggest(""), [])
 
+    def test_black_and_black_black_are_different_designs(self):
+        """The owner's rule: never linked to each other, and the one with the same colours is offered first."""
+        single, double = "CARENS(2022) BLACK 7'D MAT", "CARENS (2022) BLACK+BLACK 7'D MAT"
+        finder = self.finder(single, double)
+        self.assertEqual(finder.find("CARENS 2022 BLACK 7D MAT"), (single, "close"))
+        self.assertEqual(finder.find("CARENS 2022 BLACK BLACK 7D MAT"), (double, "close"))
+        self.assertEqual(finder.find("CARENS (2022) BLACK 7D"), (None, "none"))
+        self.assertEqual(finder.suggest("CARENS (2022) BLACK 7D"), [single, double])
+        self.assertEqual(finder.suggest("CARENS (2022) BLACK+BLACK 7D"), [double, single])
+
 
 class Importing(V2Base):
     def a(self, n):
@@ -217,7 +227,7 @@ class Importing(V2Base):
     def test_undo_takes_the_whole_import_back_but_not_what_already_arrived(self):
         self.save([self.line(self.a(1)), self.line(self.a(2)), self.line(self.a(3))])
         self.sql("UPDATE restock_orders SET status = 'received' WHERE item_key = ?", (self.a(2),))
-        self.sql("INSERT INTO restock_draft VALUES (?, ?, 7, NULL, '2026-03-19T05:00:00')", (self.a(4), self.a(4)))
+        self.sql("INSERT INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, 7, NULL, '2026-03-19T05:00:00')", (self.a(4), self.a(4)))
         self.assertEqual(self.admin.post(BASE + "/orders", json={"action": "undo"}).status_code, 200)
         self.assertEqual([(o[0], o[5]) for o in self.orders()], [(self.a(2), "received")])
         with self.db.get_connection() as conn:
@@ -257,7 +267,7 @@ class Importing(V2Base):
         got = self.admin.post(BASE + "/import", json={"action": "preview", "file": base64.b64encode(out.getvalue()).decode()}).get_json()
         self.assertEqual([(l["item_name"], l["qty"], l["match"]) for l in got["lines"]], [(self.a(1), 3, "exact")])
 
-        self.sql("INSERT INTO restock_draft VALUES (?, ?, 7, 'dark', '2026-03-19T05:00:00')", (self.a(4), self.a(4)))
+        self.sql("INSERT INTO restock_draft (item_key, item_name, qty, note, added_at_utc) VALUES (?, ?, 7, 'dark', '2026-03-19T05:00:00')", (self.a(4), self.a(4)))
         self.save([self.line(self.a(2), 5, "2026-03-02", "2026-04-01")])
         for what, expected in (("order", (self.a(4), 7, "2026-03-20", None, "dark")), ("ordered", (self.a(2), 5, "2026-03-02", "2026-04-01", ""))):
             data = self.export(what).data

@@ -26,6 +26,8 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+import stock_policy
+
 logger = logging.getLogger(__name__)
 
 RETENTION_DAYS = 400
@@ -83,7 +85,8 @@ def advice_rows(data):
         for entry in entries:
             row = make_row(*entry)
             rows.append({"item_key": row["item_key"], "item_name": row["item_name"], "list": name, "in_stock": row["in_stock"],
-                         "sold": row["sold"], "suggested": row["suggested_qty"], "repeat": 1 if row.get("repeat_90") else 0})
+                         "sold": row["sold"], "suggested": row["suggested_qty"], "repeat": 1 if row.get("repeat_90") else 0,
+                         "chance": row.get("chance")})
     return rows
 
 
@@ -104,9 +107,10 @@ def note_advice(conn, rows, now=None):
         else:
             conn.execute(
                 "INSERT INTO stock_advice_log (item_key, item_name, list, first_seen_utc, last_seen_utc, in_stock_first, in_stock_last, "
-                "sold_first, sold_last, suggested_first, suggested_last, repeat_90) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sold_first, sold_last, suggested_first, suggested_last, repeat_90, chance_first, policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (row["item_key"], row["item_name"], row["list"], at, at, row["in_stock"], row["in_stock"], row["sold"], row["sold"],
-                 row["suggested"], row["suggested"], row["repeat"]))
+                 row["suggested"], row["suggested"], row["repeat"], row.get("chance"),
+                 stock_policy.VERSION if row.get("chance") is not None else None))
     ended = 0
     if rows:
         for ident, rid in open_rows.items():
@@ -274,6 +278,67 @@ def _deliveries(conn):
             "with_expected": len(late), "median_days_after_expected": _median(late), "on_time": sum(1 for d in late if d <= 0)}
 
 
+def _chances(conn, now):
+    """Were the chances right? For designs that came on Order first at least 30 days ago: of each verdict, how many sold in those 30
+    days and how many the shop bought. A design that was never restocked cannot sell, so those are counted apart."""
+    result = {name: {"judged": 0, "said": 0, "bought": 0, "on_shelf": 0, "sold": 0} for name in stock_policy.VERDICTS}
+    for key, first_seen, in_stock, percent in conn.execute(
+            "SELECT item_key, first_seen_utc, in_stock_first, chance_first FROM stock_advice_log WHERE list = 'first' AND chance_first IS NOT NULL "
+            "AND first_seen_utc <= ?", (_stamp(now - timedelta(days=30)),)):
+        row = result[stock_policy.verdict(percent / 100.0)]
+        start, end = first_seen[:10], _stamp(_parse(first_seen) + timedelta(days=30))[:10]
+        bought = conn.execute("SELECT 1 FROM purchase_lines WHERE item_key = ? AND kind = 'purchase' AND day >= ? AND day <= ? LIMIT 1", (key, start, end)).fetchone()
+        row["judged"] += 1
+        row["said"] += percent
+        row["bought"] += bool(bought)
+        if bought or in_stock:
+            row["on_shelf"] += 1
+            row["sold"] += _sales_after(conn, key, start, end) > 0
+    return result
+
+
+def _asked(conn):
+    """What customers asked for and did not find, most asked first."""
+    found = {}
+    for key, detail in conn.execute("SELECT item_key, detail FROM stock_action_log WHERE action = 'asked' ORDER BY id"):
+        try:
+            data = json.loads(detail or "{}")
+        except ValueError:
+            data = {}
+        row = found.setdefault(key, {"name": data.get("name") or key, "times": 0, "known": bool(data.get("known"))})
+        row["times"] += 1
+    return sorted(found.values(), key=lambda row: (-row["times"], row["name"]))
+
+
+def _set_aside(conn):
+    """{reason: {"count", "sold_after"}}: designs answered "Not now", and how many of them sold anyway in the 30 days after."""
+    found = {}
+    for key, at, detail in conn.execute("SELECT item_key, at_utc, detail FROM stock_action_log WHERE action = 'aside'"):
+        try:
+            reason = json.loads(detail or "{}").get("reason") or "?"
+        except ValueError:
+            reason = "?"
+        row = found.setdefault(reason, {"count": 0, "sold_after": 0})
+        row["count"] += 1
+        after = (_parse(at) + timedelta(days=1)).strftime("%Y-%m-%d")
+        row["sold_after"] += _sales_after(conn, key, after, (_parse(at) + timedelta(days=30)).strftime("%Y-%m-%d")) > 0
+    return found
+
+
+def _late_bills(conn):
+    """How long after their date purchase bills reach the site."""
+    middle, most, bills = [], 0, 0
+    for detail, in conn.execute("SELECT detail FROM stock_action_log WHERE action = 'bills'"):
+        try:
+            data = json.loads(detail or "{}")
+        except ValueError:
+            continue
+        bills += data.get("bills", 0)
+        middle += [data.get("days_late", 0)] * data.get("bills", 0)
+        most = max(most, data.get("most", 0))
+    return {"bills": bills, "median_days": _median(middle), "most": most}
+
+
 def build_report(conn, now=None):
     now = _now(now)
     since = _stamp(now - timedelta(days=28))
@@ -296,6 +361,10 @@ def build_report(conn, now=None):
     report["ordered_without_advice"] = _ordered_without_advice(conn, now)
     report["quantities"] = _quantity_choices(conn)
     report["deliveries"] = _deliveries(conn)
+    report["chances"] = _chances(conn, now)
+    report["asked"] = _asked(conn)
+    report["set_aside"] = _set_aside(conn)
+    report["late_bills"] = _late_bills(conn)
     return report
 
 
@@ -307,7 +376,9 @@ def _num(value, digits=1):
     return "n/a" if value is None else ("%." + str(digits) + "f") % value
 
 
-LIST_NAMES = {"first": "Order first", "sold": "Sold out", "last": "Last piece"}
+VERDICT_NAMES = {"now": "Order now", "worth": "Worth ordering", "wait": "Can wait"}
+ASIDE_NAMES = {"enough": "Have enough", "later": "Not now", "stop": "Stop ordering"}
+LIST_NAMES = {"first": "Order first", "sold": "To replace / Sold out", "last": "Last piece"}
 
 
 def format_report(report):
@@ -353,6 +424,22 @@ def format_report(report):
             d["with_expected"], _pct(d["on_time"], d["with_expected"]), _num(d["median_days_after_expected"])))
     if not d["received"] and not d["with_expected"]:
         out.append("  nothing received yet")
+    out += ["", "WERE THE CHANCES RIGHT?  (Order first, designs listed at least 30 days ago)"]
+    judged = [name for name in stock_policy.VERDICTS if report["chances"][name]["judged"]]
+    for name in judged:
+        c = report["chances"][name]
+        out.append("  %-17s %d designs, chance given %d%% on average; the shop bought %s; of the %d on the shelf %s sold within 30 days" % (
+            VERDICT_NAMES[name], c["judged"], round(c["said"] / float(c["judged"])), _pct(c["bought"], c["judged"]), c["on_shelf"], _pct(c["sold"], c["on_shelf"])))
+    if not judged:
+        out.append("  too early to say: this needs designs listed 30 days ago or more")
+    out += ["", "CUSTOMERS ASKED FOR  (not in the shop at the time)"]
+    out += ["  %dx %s%s" % (row["times"], row["name"], "" if row["known"] else "   (not a design the site knows)") for row in report["asked"][:15]] or ["  nothing noted yet"]
+    out += ["", "SET ASIDE WITH 'NOT NOW'"]
+    out += ["  %-14s %d designs, %d of them sold in the 30 days after" % (ASIDE_NAMES.get(reason, reason), row["count"], row["sold_after"])
+            for reason, row in sorted(report["set_aside"].items())] or ["  none"]
+    late = report["late_bills"]
+    out += ["", "PURCHASE BILLS", "  %d new bills seen; they reached the site %s days after their date (middle one), the latest %d days after" % (
+        late["bills"], _num(late["median_days"], 0), late["most"]) if late["bills"] else "  no new bills seen since this was added"]
     acts = report["actions"]["last_28_days"]
     out += ["", "USE IN THE LAST 28 DAYS",
             "  " + (", ".join("%s %d" % (k, v) for k, v in sorted(acts.items())) or "no actions"),

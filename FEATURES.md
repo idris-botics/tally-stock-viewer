@@ -98,8 +98,9 @@ was added between October and December 2026.
 
 **Stock Management (admin only, phone-first)**
 - Learns from what actually happens: changes between consecutive stock pushes, plus the shop's **sales and purchase vouchers** read from Tally one month at a time (no customer, amount or voucher number ever leaves the shop PC)
-- Tabs: *Needs restocking* (Order first, Sold out, Last piece, Cars running thin), *Order list* (copy as text, print, Excel), *Ordered* (open orders with expected dates, overdue badges, received by itself when the stock rises), *Slow stock*
-- Suggests how many to order from what the shop usually buys; learns how often designs sell again; ignores one-off big bills
+- Tabs: *Needs restocking* (Order first, To replace, Cars running thin), *Order list* (copy as text, print, Excel), *Ordered* (open orders with a correctable order date, a cross-check against purchases since that date, a keep-or-remove question for the order list, expected dates, overdue badges, received by itself when the stock rises), *Slow stock*
+- Says what to **order now**, what is **worth ordering** and what **can wait**, each with a one-line reason from the shop's own books (`stock_policy.py`, weights learned with `tools/stock_policy_train.py` and tested on later weeks); one tap adds a whole "order now" group; *Not now* sets a design aside for a while; *A customer asked for this* notes the sales Tally cannot see
+- **One out, one in**: every piece that went out is on *To replace* until it is back or ordered, and leaves by itself; the suggested quantity is never less than that, and a sure seller gets the shop's usual quantity when that is more
 - Orders made on paper or in Excel can be imported (nothing saved until a check screen is confirmed); the shop's own order sheet is understood
 - History: a year or more back, loaded slowly at quiet times, one Tally company per year handled
 - A *Sales data* box shows what has arrived, what was refused, and what the shop PC reports

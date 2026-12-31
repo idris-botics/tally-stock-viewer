@@ -284,6 +284,12 @@ def _words(key):
     return set(re.findall(r"[A-Z]+|\d+", key.upper()))
 
 
+def _repeats(key):
+    """The words written more than once. BLACK and BLACK+BLACK are two different designs (the owner's word)."""
+    words = re.findall(r"[A-Z]{3,}", key.upper())
+    return {(word, words.count(word)) for word in words if words.count(word) > 1}
+
+
 class NameFinder:
     """Finds the website's design for a name typed in a sheet. Only an exact name, or one that differs in spaces and
     punctuation alone (and fits just one design), is linked by itself. Everything else is only SUGGESTED: designs here
@@ -322,11 +328,11 @@ class NameFinder:
         candidates = set()
         for word in sorted(wanted, key=lambda w: len(self._index.get(w, ())) or 10 ** 9)[:4]:
             candidates.update(self._index.get(word, ())[:400])
-        scored = []
+        scored, repeats = [], _repeats(key)
         for other in candidates:
             words = self._sizes[other]
             shared = sum(weight(w) for w in wanted & words)
             score = shared / max(1e-9, sum(weight(w) for w in wanted | words))
             if score >= 0.35:
-                scored.append((-score, other))
+                scored.append((-score if _repeats(other) == repeats else -score / 2, other))    # BLACK+BLACK after BLACK
         return [other for _score, other in sorted(scored)[:limit]]
